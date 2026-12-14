@@ -1,0 +1,140 @@
+from __future__ import annotations
+import argparse
+import json
+import shutil
+import sys
+import zipfile
+from pathlib import Path
+from .io import Blocked, read, write, sha, lock
+from .engine import run, snapshot
+from .literature import merge
+
+def init(args):
+    repo = Path(args.repo).resolve()
+    if not repo.is_dir():
+        raise Blocked("Repository directory does not exist")
+    root = Path(args.run_dir).resolve() if args.run_dir else repo / ".paperforge" / args.name
+    if root.exists() and any(root.iterdir()):
+        raise Blocked("Run directory is not empty; choose another name or resume")
+    command = json.loads(args.agent_command) if args.agent_command else None
+    if command is not None and (not isinstance(command, list) or not command or not all(isinstance(x, str) and x for x in command)):
+        raise Blocked("agent-command must be a nonempty JSON array of executable and arguments")
+    if args.max_rounds < 2 or args.pages_per_query < 1:
+        raise Blocked("max-rounds must be >=2 and pages-per-query >=1")
+    root.mkdir(parents=True, exist_ok=True)
+    for folder in ("literature", "evidence", "paper", "audits", "repairs", "logs", "tasks", "receipts"):
+        (root / folder).mkdir(exist_ok=True)
+    write(root / "config.json", {"schema_version": "1.0", "repo": str(repo), "topic": args.topic,
+          "paper_type": args.type, "venue": args.venue, "agent_command": command,
+          "agent_timeout_seconds": 3600, "providers": ["openalex", "arxiv"],
+          "pages_per_query": args.pages_per_query, "ocr": args.ocr, "max_rounds": args.max_rounds,
+          "required_clean_rounds": 2, "max_stagnant_rounds": 2})
+    write(root / "state.json", {"stage": "plan", "round": 1, "status": "initialized", "clean_rounds": 0})
+    return {"run_directory": str(root), "next": f'paperforge run "{root}"'}
+
+def validate_config(c):
+    if c.get("paper_type") not in {"research", "narrative-review", "scoping-review", "systematic-review"}:
+        raise Blocked("Invalid paper_type")
+    for key in ("max_rounds", "pages_per_query", "agent_timeout_seconds", "required_clean_rounds", "max_stagnant_rounds"):
+        if type(c.get(key)) is not int or c[key] < 1:
+            raise Blocked("Invalid positive integer config: " + key)
+    if c["required_clean_rounds"] < 2:
+        raise Blocked("At least two clean audit rounds are required")
+    if not isinstance(c.get("providers"), list) or any(p not in {"openalex", "arxiv"} for p in c["providers"]):
+        raise Blocked("Unknown discovery provider")
+    cmd = c.get("agent_command")
+    if cmd is not None and (not isinstance(cmd, list) or not cmd or not all(isinstance(x, str) and x for x in cmd)):
+        raise Blocked("agent_command must be null or a JSON argv array")
+    if not Path(c["repo"]).is_dir():
+        raise Blocked("Repository path is unavailable")
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="PaperForge research-paper orchestration")
+    sub = parser.add_subparsers(dest="command", required=True)
+    p = sub.add_parser("init", help="Create a repository-specific run")
+    p.add_argument("--repo", default=".")
+    p.add_argument("--run-dir")
+    p.add_argument("--name", default="paper")
+    p.add_argument("--topic", default="", help="Infer from codebase when omitted")
+    p.add_argument("--type", choices=["research", "narrative-review", "scoping-review", "systematic-review"], default="research")
+    p.add_argument("--venue", default="")
+    p.add_argument("--agent-command", help='JSON argument array; prompt sent on stdin, shell=False')
+    p.add_argument("--max-rounds", type=int, default=8)
+    p.add_argument("--pages-per-query", type=int, default=2)
+    p.add_argument("--ocr", action="store_true")
+    for name in ("run", "status", "recheck"):
+        q = sub.add_parser(name); q.add_argument("run_dir")
+    p = sub.add_parser("import-pdf", help="Add a lawfully obtained local paper before discovery")
+    p.add_argument("run_dir"); p.add_argument("pdf"); p.add_argument("--title", required=True)
+    p.add_argument("--doi", default=""); p.add_argument("--source-url", default="")
+    p = sub.add_parser("export", help="Export own manuscript and audit records; excludes third-party full text")
+    p.add_argument("run_dir"); p.add_argument("--out", required=True)
+    args = parser.parse_args(argv)
+    try:
+        if args.command == "init":
+            result = init(args)
+        else:
+            root = Path(args.run_dir).resolve()
+            config = read(root / "config.json"); validate_config(config)
+            if args.command == "run":
+                result = run(root)
+            elif args.command == "status":
+                result = read(root / "state.json")
+                if result["stage"] == "done":
+                    result["artifacts_unchanged"] = result.get("final_digest") == snapshot(root, config)
+                result["pending_task"] = read(root / "pending.json") if (root / "pending.json").exists() else None
+            elif args.command == "recheck":
+                with lock(root):
+                    state = read(root / "state.json")
+                    if not (root / "paper/main.pdf").exists():
+                        raise Blocked("No manuscript to recheck; resume the unfinished stages")
+                    state.update(stage="build", round=state["round"] + 1, auditor_index=0, clean_rounds=0, status="running")
+                    state.pop("audit_digest", None); state.pop("final_digest", None); state.pop("blocked_reason", None)
+                    (root / "pending.json").unlink(missing_ok=True)
+                    write(root / "state.json", state)
+                    result = state
+            elif args.command == "import-pdf":
+                with lock(root):
+                    state = read(root / "state.json")
+                    if state["stage"] not in {"plan", "discover"}:
+                        raise Blocked("Import before discovery; later literature changes require a new run")
+                    import pymupdf
+                    with pymupdf.open(args.pdf) as doc:
+                        if not len(doc) or doc.needs_pass:
+                            raise Blocked("PDF is empty or encrypted")
+                    path = root / "literature/additional.json"
+                    records = read(path) if path.exists() else []
+                    record = merge([{"title": args.title, "doi": args.doi, "source_url": args.source_url,
+                                     "pdf_urls": [], "discovered_by": ["local-import"]}])[0]
+                    records = merge(records + [record])
+                    target = root / "literature/pdfs" / (record["id"] + ".pdf")
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(args.pdf, target)
+                    write(path, records)
+                    result = {"id": record["id"], "pdf_sha256": sha(target)}
+            elif args.command == "export":
+                dest = Path(args.out).resolve()
+                if dest.is_relative_to(root):
+                    raise Blocked("Export destination must be outside the run directory")
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                state = read(root / "state.json")
+                if state["stage"] == "done" and state.get("final_digest") != snapshot(root, config):
+                    raise Blocked("Artifacts changed after final pass; recheck before exporting")
+                with lock(root), zipfile.ZipFile(dest, "w", zipfile.ZIP_DEFLATED) as z:
+                    for folder in ("paper", "audits", "repairs"):
+                        for p in sorted((root / folder).rglob("*")):
+                            if p.is_file() and not p.is_symlink():
+                                z.write(p, p.relative_to(root).as_posix())
+                    for name in ("issues.json", "state.json", "research_brief.md", "protocol.json"):
+                        if (root / name).exists():
+                            z.write(root / name, name)
+                result = {"archive": str(dest), "status": read(root / "state.json")["status"],
+                          "note": "Inspect for private project details before publication. Third-party full texts excluded."}
+        print(json.dumps(result, indent=2))
+        return 0
+    except (Blocked, OSError, ValueError, KeyError) as exc:
+        print(f"Blocked: {exc}", file=sys.stderr)
+        return 2
+
+if __name__ == "__main__":
+    raise SystemExit(main())

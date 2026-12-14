@@ -1,0 +1,305 @@
+from __future__ import annotations
+import hashlib
+import json
+import os
+import subprocess
+from pathlib import Path
+from .io import Blocked, read, write, sha, inside, event, lock
+from .literature import discover, ingest
+from .prompts import SKILLS, task_text
+
+IGNORE = {".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache", ".paperforge"}
+SOURCE = {".py", ".ipynb", ".r", ".R", ".jl", ".js", ".ts", ".tsx", ".java", ".c", ".cpp", ".h", ".rs", ".go", ".sh", ".md", ".json", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".tex", ".bib", ".csv"}
+OUTPUTS = {
+    "plan": ["protocol.json", "repository_inventory.json", "research_brief.md"],
+    "screen": ["literature/selection.json", "literature/coverage.md"],
+    "evidence": ["evidence/extraction_review.json", "evidence/claims.json", "evidence/studies.json", "evidence/gaps.md"],
+    "draft": ["paper/main.tex", "paper/references.bib", "paper/main.pdf", "paper/build.log", "paper/outline.md",
+              "evidence/citation_ledger.json", "evidence/result_manifest.json", "evidence/readiness.json", "evidence/visual_checks.json"],
+}
+
+def snapshot(root, config):
+    """Hash stage inputs, manuscript, corpus and source files, excluding runtime reports."""
+    files = {}
+    repo = Path(config["repo"])
+    for p in repo.rglob("*"):
+        if p.is_symlink() or not p.is_file() or p.is_relative_to(root):
+            continue
+        rel = p.relative_to(repo)
+        if any(part in IGNORE for part in rel.parts) or p.suffix not in SOURCE:
+            continue
+        files["repo/" + rel.as_posix()] = sha(p)
+    for folder in ("paper", "evidence", "literature"):
+        for p in (root / folder).rglob("*"):
+            if p.is_file() and not p.is_symlink():
+                files[p.relative_to(root).as_posix()] = sha(p)
+    for name in ("protocol.json", "research_brief.md", "repository_inventory.json"):
+        if (root / name).exists():
+            files[name] = sha(root / name)
+    # Operational limits and adapter configuration do not change scientific inputs.
+    files["config"] = hashlib.sha256(json.dumps({k: config[k] for k in ("repo", "topic", "paper_type", "venue")}, sort_keys=True).encode()).hexdigest()
+    return hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest()
+
+def required_outputs(root, paths):
+    for name in paths:
+        p = inside(root, name)
+        if not p.is_file() or p.stat().st_size == 0:
+            raise Blocked(f"Missing/empty required output: {name}")
+        if p.suffix == ".json":
+            read(p)
+        if p.suffix == ".pdf":
+            import pymupdf
+            with pymupdf.open(p) as doc:
+                if not len(doc) or doc.needs_pass:
+                    raise Blocked("Manuscript PDF is empty or locked")
+
+def run_agent(root, config, stage, round_no=0, frozen=None):
+    tag = stage.replace(":", "_") + f"_{round_no:02}"
+    receipt = root / "receipts" / (tag + ".json")
+    task = root / "tasks" / (tag + ".md")
+    audit = stage.startswith("audit:")
+    if audit:
+        skill = stage.split(":", 1)[1]
+        base = f"audits/round-{round_no:02}/{skill}"
+        outputs = [base + ".md", base + ".json"]
+    elif stage == "repair":
+        outputs = [f"repairs/round-{round_no:02}.json", "paper/main.pdf", "evidence/readiness.json"]
+    else:
+        outputs = OUTPUTS[stage]
+    pending_file = root / "pending.json"
+    if pending_file.exists():
+        pending = read(pending_file)
+        if pending["tag"] != tag:
+            raise Blocked("Pending task does not match run state")
+        digest = pending["input_digest"]
+    else:
+        digest = frozen or snapshot(root, config)
+        write(pending_file, {"tag": tag, "input_digest": digest})
+    if not receipt.exists():
+        task.parent.mkdir(parents=True, exist_ok=True)
+        receipt.parent.mkdir(parents=True, exist_ok=True)
+        text = task_text(stage, root, config, receipt, outputs, digest, round_no)
+        task.write_text(text, encoding="utf-8")
+        command = config.get("agent_command")
+        if not command:
+            raise Blocked(f"Agent task ready: {task}. Execute it with your coding agent, then resume.")
+        env = dict(os.environ, PAPERFORGE_TASK=str(task), PAPERFORGE_RUN=str(root), PAPERFORGE_RECEIPT=str(receipt))
+        log = root / "logs" / (tag + ".log")
+        log.parent.mkdir(parents=True, exist_ok=True)
+        event(root, "agent_start", stage=stage, round=round_no)
+        with log.open("w", encoding="utf-8") as out:
+            try:
+                result = subprocess.run(command, input=text, text=True, cwd=config["repo"], env=env,
+                                        stdout=out, stderr=subprocess.STDOUT, timeout=config["agent_timeout_seconds"], shell=False)
+            except subprocess.TimeoutExpired as exc:
+                raise Blocked(f"Agent timed out; inspect {log}") from exc
+        if result.returncode:
+            raise Blocked(f"Agent exited {result.returncode}; inspect {log}")
+        if not receipt.exists():
+            raise Blocked(f"Agent produced no receipt; inspect {log}")
+    r = read(receipt)
+    if r.get("stage") != stage or r.get("input_digest") != digest or r.get("outputs") != outputs:
+        raise Blocked(f"Invalid/stale receipt: {receipt}")
+    required_outputs(root, outputs)
+    if audit and snapshot(root, config) != digest:
+        raise Blocked("Audit inputs changed during review. Use recheck to start a fresh audit round.")
+    if audit:
+        validate_report(root, read(root / outputs[1]), skill, digest)
+    pending_file.unlink(missing_ok=True)
+    event(root, "stage_completed", stage=stage, round=round_no, input_digest=digest)
+
+def validate_report(root, report, skill, digest):
+    if report.get("skill") != skill or report.get("input_digest") != digest:
+        raise Blocked(f"Wrong skill or stale audit for {skill}")
+    if type(report.get("coverage_complete")) is not bool:
+        raise Blocked("Audit requires boolean coverage_complete")
+    n = report.get("unverified_count")
+    if type(n) is not int or n < 0:
+        raise Blocked("Audit requires nonnegative unverified_count")
+    checks = report.get("checks")
+    if not isinstance(checks, list) or not checks:
+        raise Blocked("Audit must contain actual checks")
+    for check in checks:
+        if check.get("status") not in {"pass", "fail", "unverified", "not_applicable"} or not check.get("name") or not check.get("reason"):
+            raise Blocked("Invalid audit check")
+        if not check.get("evidence_path") or not inside(root, check["evidence_path"]).is_file():
+            raise Blocked("Audit check evidence file missing")
+    issues = report.get("issues")
+    if not isinstance(issues, list):
+        raise Blocked("Audit must contain an issues array")
+    ids = set()
+    for issue in issues:
+        if not all(isinstance(issue.get(k), str) and issue[k].strip() for k in ("id", "location", "finding", "evidence", "fix")):
+            raise Blocked("Incomplete issue record")
+        if issue["id"] in ids:
+            raise Blocked("Duplicate audit issue ID")
+        ids.add(issue["id"])
+        if issue.get("severity") not in {"critical", "major", "moderate", "minor", "nit"} or issue.get("status") not in {"open", "resolved", "disputed"}:
+            raise Blocked("Invalid issue severity or status")
+
+def gate(root, reports):
+    failures = []
+    build_record = read(root / "paper/build_checks.json")
+    if build_record.get("problems") or build_record.get("pdf_sha256") != sha(root / "paper/main.pdf") or build_record.get("source_sha256") != sha(root / "paper/main.tex"):
+        failures.append("build errors, unresolved references or stale PDF")
+    for r in reports:
+        if not r["coverage_complete"] or r["unverified_count"]:
+            failures.append(r["skill"] + ": incomplete coverage/unverified items")
+        if any(c["status"] in {"fail", "unverified"} for c in r["checks"]):
+            failures.append(r["skill"] + ": failed/unverified checks")
+        if any(i["status"] != "resolved" for i in r["issues"]):
+            failures.append(r["skill"] + ": unresolved issues")
+    ready = read(root / "evidence/readiness.json")
+    for key in ("unverified_claims", "unverified_references", "missing_extractions"):
+        if type(ready.get(key)) is not int or ready[key] != 0:
+            failures.append("readiness: " + key)
+    if ready.get("coverage_complete") is not True:
+        failures.append("readiness: incomplete coverage")
+    # Require a review row for every extracted source, pinned to the exact downloaded PDF.
+    corpus = read(root / "literature/corpus.json")["records"]
+    reviews = read(root / "evidence/extraction_review.json").get("records", [])
+    mapping = {r["id"]: r for r in reviews}
+    if len(mapping) != len(reviews):
+        failures.append("duplicate extraction review IDs")
+    for record in corpus:
+        if record["status"] != "extracted":
+            failures.append("included full text unavailable: " + record["id"])
+            continue
+        review = mapping.get(record["id"], {})
+        parsed = read(inside(root, record["json"]))
+        actual_sha = sha(inside(root, record["pdf"]))
+        if review.get("status") != "verified" or review.get("pdf_sha256") != actual_sha or parsed.get("pdf_sha256") != actual_sha or review.get("page_count_checked") != parsed.get("page_count") or review.get("problems") != []:
+            failures.append("extraction not verified: " + record["id"])
+    claims = read(root / "evidence/claims.json").get("claims")
+    if not isinstance(claims, list) or not claims:
+        failures.append("missing claims ledger")
+    elif any(c.get("kind") != "proposed" and c.get("support") != "supported" for c in claims):
+        failures.append("unsupported claims in ledger")
+    refs = read(root / "evidence/citation_ledger.json").get("references")
+    if not isinstance(refs, list) or not refs or any(r.get("status") != "verified" or not r.get("metadata_url") or not r.get("claims") or any(c.get("support") != "supported" for c in r.get("claims", [])) for r in refs):
+        failures.append("unverified citation ledger")
+    return failures
+
+def update_ledger(root, reports, round_no):
+    path = root / "issues.json"
+    ledger = read(path) if path.exists() else {}
+    present = set()
+    for report in reports:
+        for issue in report["issues"]:
+            key = report["skill"] + "/" + issue["id"]
+            present.add(key)
+            entry = ledger.setdefault(key, {"first_seen": round_no, "history": []})
+            entry["history"].append(dict(issue, round=round_no))
+            entry["status"] = issue["status"]
+    # Absence is NOT proof of resolution. Reviewer must explicitly report closure.
+    unresolved = [k for k, v in ledger.items() if v["status"] != "resolved"]
+    write(path, ledger)
+    return unresolved
+
+def build(root, config):
+    """Compile the source ourselves; a supplied PDF is never sufficient."""
+    folder = root / "paper"
+    command = config.get("build_command", ["latexmk", "-pdf", "-interaction=nonstopmode", "-halt-on-error", "main.tex"])
+    if not isinstance(command, list) or not command or not all(isinstance(x, str) for x in command):
+        raise Blocked("build_command must be a JSON argument array")
+    with (folder / "build.log").open("w", encoding="utf-8") as output:
+        try:
+            result = subprocess.run(command, cwd=folder, stdout=output, stderr=subprocess.STDOUT,
+                                    timeout=300, shell=False)
+        except subprocess.TimeoutExpired as exc:
+            raise Blocked("Manuscript build timed out") from exc
+    if result.returncode:
+        raise Blocked("Manuscript build failed; inspect paper/build.log and repair source before resume")
+    required_outputs(root, ["paper/main.pdf"])
+    import re
+    logs = (folder / "build.log").read_text(errors="replace")
+    if (folder / "main.log").exists():
+        logs += (folder / "main.log").read_text(errors="replace")
+    problems = sorted(set(re.findall(r"[^\n]*(?:undefined|Overfull \\[hv]box|multiply defined)[^\n]*", logs, re.I)))
+    import pymupdf
+    previews = folder / "previews"
+    previews.mkdir(exist_ok=True)
+    for p in previews.glob("page_*.png"):
+        p.unlink()
+    with pymupdf.open(folder / "main.pdf") as document:
+        for i, page in enumerate(document):
+            page.get_pixmap(dpi=140).save(previews / f"page_{i + 1:04}.png")
+    write(folder / "build_checks.json", {"command": command, "exit_code": result.returncode,
+          "source_sha256": sha(folder / "main.tex"), "pdf_sha256": sha(folder / "main.pdf"), "problems": problems})
+
+
+def run(root):
+    root = Path(root).resolve()
+    config = read(root / "config.json")
+    with lock(root):
+        state = read(root / "state.json")
+        try:
+            if state["stage"] == "done":
+                if state.get("final_digest") != snapshot(root, config):
+                    raise Blocked("Files changed after the final pass; run recheck")
+                return state
+            while True:
+                stage = state["stage"]
+                event(root, "stage_start", stage=stage, round=state["round"])
+                if stage in {"plan", "screen", "evidence", "draft"}:
+                    run_agent(root, config, stage)
+                    state["stage"] = {"plan": "discover", "screen": "ingest", "evidence": "draft", "draft": "build"}[stage]
+                elif stage == "discover":
+                    discover(root, config); state["stage"] = "screen"
+                elif stage == "ingest":
+                    ingest(root, config); state["stage"] = "evidence"
+                elif stage == "build":
+                    build(root, config); state["stage"] = "audit"
+                elif stage == "audit":
+                    if state["round"] > config["max_rounds"]:
+                        raise Blocked("Audit-round budget reached; remaining issues preserved. Raise max_rounds to continue.")
+                    digest = state.get("audit_digest") or snapshot(root, config)
+                    state["audit_digest"] = digest
+                    write(root / "state.json", state)
+                    if snapshot(root, config) != digest:
+                        raise Blocked("Frozen audit candidate changed; run recheck")
+                    for index in range(state.get("auditor_index", 0), len(SKILLS)):
+                        run_agent(root, config, "audit:" + SKILLS[index], state["round"], digest)
+                        state["auditor_index"] = index + 1
+                        write(root / "state.json", state)
+                    reports = [read(root / f"audits/round-{state['round']:02}/{s}.json") for s in SKILLS]
+                    unresolved = update_ledger(root, reports, state["round"])
+                    failures = gate(root, reports)
+                    if unresolved:
+                        failures.append(f"{len(unresolved)} historical issues lack explicit resolution")
+                    write(root / f"audits/round-{state['round']:02}/gate.json", {"input_digest": digest, "failures": failures, "unresolved": unresolved})
+                    state["auditor_index"] = 0
+                    state.pop("audit_digest", None)
+                    if not failures:
+                        state["clean_rounds"] += 1
+                        if state["clean_rounds"] >= config["required_clean_rounds"]:
+                            state.update(stage="done", status="ready_for_author_review", final_digest=digest)
+                        else:
+                            state["round"] += 1
+                    else:
+                        state["clean_rounds"] = 0
+                        state["stage"] = "repair"
+                        state["last_failures"] = failures
+                elif stage == "repair":
+                    before = snapshot(root, config)
+                    run_agent(root, config, "repair", state["round"])
+                    after = snapshot(root, config)
+                    state["stagnant_rounds"] = state.get("stagnant_rounds", 0) + 1 if before == after else 0
+                    state["round"] += 1
+                    state["stage"] = "build"
+                    write(root / "state.json", state)
+                    if state["stagnant_rounds"] >= config["max_stagnant_rounds"]:
+                        raise Blocked("Repair cycles made no artifact changes. Resolve blockers before resuming.")
+                else:
+                    raise Blocked(f"Unknown stage: {stage}")
+                state["status"] = "ready_for_author_review" if state["stage"] == "done" else "running"
+                state.pop("blocked_reason", None)
+                write(root / "state.json", state)
+                if state["stage"] == "done":
+                    event(root, "complete", digest=state["final_digest"])
+                    return state
+        except (Blocked, OSError, ValueError, KeyError) as exc:
+            state.update(status="blocked", blocked_reason=str(exc))
+            write(root / "state.json", state)
+            event(root, "blocked", reason=str(exc))
+            raise Blocked(str(exc)) from exc

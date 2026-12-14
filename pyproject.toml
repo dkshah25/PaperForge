@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "paperforge-orchestrator"
+version = "0.1.0"
+description = "Evidence-first, repository-aware research and review paper orchestration"
+requires-python = ">=3.10"
+dependencies = ["PyMuPDF>=1.24,<2"]
+
+[project.scripts]
+paperforge = "paperforge.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+paperforge = ["resources/**/*.md", "resources/**/*.py"]
