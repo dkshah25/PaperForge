@@ -22,3 +22,9 @@
 - **Stable issue identity**: Added issue fingerprinting (`skill|location|finding`), ID-drift linking (`superseded`), 2-round `disputed` deadlock detection (`disputes.md`, `needs_author_decision`), and oscillation detection.
 - **Convergence reporting**: Writes `audits/round-NN/summary.md` after each audit round with severity counts and new/recurring/resolved/waived/oscillation status.
 - **Per-stage agents**: Added `agent_commands` and `agent_timeouts` config support and `self_grading_warning` in `paperforge status`.
+
+### Phase 4: Literature quality and scale
+- **Rich discovery metadata**: Reconstructs OpenAlex `abstract_inverted_index`, captures arXiv `summary`, `venue`, `work_type`, `publication_status`, `citation_count`, `is_retracted`, `language`, and `license`; cross-identity `merge()` fills missing fields and records `match_reason` and `version_family`.
+- **Batched screening**: Added `prepare_screening_batches()` with query-term/citation/recency pre-ranking, configurable `max_candidates` (default 600) and `screening_batch_size` (default 60).
+- **Compact corpus**: `extract()` emits `literature/text/<id>.md` with page markers and table flags, writes `.json.gz` alongside JSON (with transparent `io.read()` support), and enforces PDF page/size limits.
+- **Unpaywall**: Added optional `unpaywall_lookup()` when `UNPAYWALL_EMAIL` is set.

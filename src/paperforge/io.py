@@ -1,5 +1,6 @@
 from __future__ import annotations
 import contextlib
+import gzip
 import hashlib
 import json
 import os
@@ -16,7 +17,12 @@ def now():
 def read(path, expect=None):
     p = Path(path)
     try:
-        raw = p.read_text(encoding="utf-8")
+        if p.suffix == ".gz" or (not p.exists() and p.with_suffix(p.suffix + ".gz").exists()):
+            gz_path = p if p.suffix == ".gz" else p.with_suffix(p.suffix + ".gz")
+            with gzip.open(gz_path, "rt", encoding="utf-8") as f:
+                raw = f.read()
+        else:
+            raw = p.read_text(encoding="utf-8")
     except UnicodeDecodeError as exc:
         raise Blocked(f"Encoding error reading {p}: {type(exc).__name__}: {exc}") from exc
     if raw.startswith("\ufeff"):

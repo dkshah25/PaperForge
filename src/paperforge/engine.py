@@ -7,7 +7,7 @@ import shutil
 import subprocess
 from pathlib import Path
 from .io import Blocked, read, write, sha, inside, event, lock, save_traceback
-from .literature import discover, ingest
+from .literature import discover, ingest, prepare_screening_batches
 from .prompts import SKILLS, task_text
 from .verify import verify_all, verify_citations
 
@@ -602,6 +602,8 @@ def run(root):
                 stage = state["stage"]
                 event(root, "stage_start", stage=stage, round=state["round"])
                 if stage in {"plan", "screen", "evidence", "draft"}:
+                    if stage == "screen":
+                        prepare_screening_batches(root, config)
                     run_agent(root, config, stage)
                     state["stage"] = {"plan": "discover", "screen": "ingest", "evidence": "draft", "draft": "build"}[stage]
                 elif stage == "discover":

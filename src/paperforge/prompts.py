@@ -60,7 +60,8 @@ eligibility reassessments later. Write literature/coverage.md with databases/dat
 limits, missing sources, snowballing rounds, and an honest stopping rationale. Aim for
 broad defensible coverage within configured limits, never 'all papers'.
 """,
-"evidence": """Read every included PDF and corresponding JSON, including appendices. Start
+"evidence": """Read every included paper's compact text at literature/text/<id>.md first, and consult
+literature/json/<id>.json and page renders for tables, equations, and reconciliation. Start
 from literature/corpus.json. Reconcile reading order, missing pages, equations, captions,
 footnotes, tables, references and figures against page renders. For complex PDFs use an
 available structured parser (e.g. local GROBID TEI plus normalized JSON), OCR or manual
