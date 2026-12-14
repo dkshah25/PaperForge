@@ -61,6 +61,9 @@ def sha(path):
     return h.hexdigest()
 
 def inside(root, relative):
+    rel_str = str(relative)
+    if rel_str.startswith("\\\\") or (len(rel_str) >= 2 and rel_str[1] == ":" and rel_str[0].isalpha()):
+        raise Blocked(f"Path escapes run directory: {relative}")
     p = (Path(root) / relative).resolve()
     if not p.is_relative_to(Path(root).resolve()):
         raise Blocked(f"Path escapes run directory: {relative}")

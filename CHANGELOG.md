@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.2.0] - Unreleased
+## [0.2.0] - 2026-12-14
 
 ### Phase 1: Run-stoppers
 - **Deterministic snapshots**: `snapshot()` now hashes only source-of-truth inputs using `os.walk` with `IGNORE` directory pruning, excludes derived TeX build artifacts (`main.pdf`, `*.aux`, `*.log`, `previews/`, `build_checks.json`, etc.), and sets `SOURCE_DATE_EPOCH` and `FORCE_SOURCE_DATE=1` during `build()`.

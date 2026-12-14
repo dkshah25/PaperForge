@@ -7,7 +7,7 @@ scoping, and systematic reviews. Run it against an existing repository. A config
 coding agent supplies scientific judgment, web verification, writing, and repairs;
 Python handles persistent state, acquisition, extraction, compilation, and release gates.
 
-Version 0.1.0 is a working initial implementation, not an autonomous scientist or a
+Version 0.2.0 is a hardened orchestrator (currently unpiloted), not an autonomous scientist or a
 promise of publication. No manuscript or live scientific review is included in this repository.
 
 ## What is implemented

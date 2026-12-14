@@ -51,7 +51,7 @@ class PipelineTests(unittest.TestCase):
         state = self.full_run()
         self.assertEqual(state["status"], "ready_for_author_review")
         self.assertEqual(state["clean_rounds"], 2)
-        self.assertEqual(len(list((self.root / "audits").glob("round-*/*.md"))), 8)
+        self.assertEqual(len(list((self.root / "audits").glob("round-*/*.md"))), 10)
         self.assertEqual(run(self.root)["final_digest"], state["final_digest"])
 
     def test_repair_then_two_clean_rounds(self):
