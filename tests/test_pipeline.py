@@ -40,6 +40,8 @@ class PipelineTests(unittest.TestCase):
         import shutil
         if shutil.which("tectonic"):
             config["build_command"] = ["tectonic", "--keep-logs", "main.tex"]
+        elif shutil.which("pdflatex"):
+            config["build_command"] = ["pdflatex", "-interaction=nonstopmode", "-halt-on-error", "main.tex"]
         config["agent_command"] = [sys.executable, str(Path(__file__).with_name("fake_agent.py"))]
         config.update(overrides)
         write(self.root / "config.json", config)
@@ -111,7 +113,12 @@ class PipelineTests(unittest.TestCase):
         with self.assertRaises(Blocked): inside(self.root, "../outside")
 
     def test_symlink_escape(self):
-        (self.root / "escape").symlink_to(self.repo, target_is_directory=True)
+        try:
+            (self.root / "escape").symlink_to(self.repo, target_is_directory=True)
+        except OSError as exc:
+            if getattr(exc, "winerror", None) == 1314:
+                self.skipTest("Symlink creation requires elevated privileges on Windows")
+            raise
         with self.assertRaises(Blocked): inside(self.root, "escape/source")
 
     def test_lock(self):
