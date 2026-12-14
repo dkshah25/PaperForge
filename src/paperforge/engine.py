@@ -9,6 +9,7 @@ from pathlib import Path
 from .io import Blocked, read, write, sha, inside, event, lock, save_traceback
 from .literature import discover, ingest
 from .prompts import SKILLS, task_text
+from .verify import verify_all, verify_citations
 
 IGNORE = {".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox", ".nox", ".paperforge"}
 SOURCE = {".py", ".ipynb", ".r", ".R", ".jl", ".js", ".ts", ".tsx", ".java", ".c", ".cpp", ".h", ".rs", ".go", ".sh", ".md", ".json", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".tex", ".bib", ".csv"}
@@ -62,8 +63,11 @@ def snapshot(root, config):
             continue
         files[p.relative_to(root).as_posix()] = sha(p)
     for folder in ("evidence", "literature"):
-        for p in _walk_files(root / folder):
-            files[p.relative_to(root).as_posix()] = sha(p)
+        for p in _walk_files(root / folder, prune_dirs={".verify_cache"}):
+            rel = p.relative_to(root).as_posix()
+            if rel in {"evidence/citation_verification.json", "evidence/claim_verification.json"}:
+                continue
+            files[rel] = sha(p)
     for name in ("protocol.json", "research_brief.md", "repository_inventory.json"):
         if (root / name).exists():
             files[name] = sha(root / name)
@@ -282,7 +286,50 @@ def gate(root, reports, config=None):
     refs = refs_data.get("references")
     if not isinstance(refs, list) or not refs or any(not isinstance(r, dict) for r in refs) or any(r.get("status") != "verified" or not r.get("metadata_url") or not isinstance(r.get("claims"), list) or not r.get("claims") or any(not isinstance(c, dict) or c.get("support") != "supported" for c in r.get("claims", [])) for r in refs):
         failures.append("unverified citation ledger")
+    failures.extend(verify_all(root, config))
     return failures
+
+
+def enforce_repair_contract(root: Path, config: dict, round_no: int, before_snap: str, after_snap: str):
+    repair_path = root / f"repairs/round-{round_no:02}.json"
+    rep = read(repair_path, expect=dict)
+    tex_path = root / "paper/main.tex"
+    if tex_path.is_file() and rep.get("manuscript_sha256") != sha(tex_path):
+        raise Blocked(f"{repair_path.name}: manuscript_sha256 does not match current paper/main.tex")
+    changed = rep.get("changed_files")
+    if not isinstance(changed, list) or not all(isinstance(x, str) for x in changed):
+        raise Blocked(f"{repair_path.name}: changed_files must be a list of strings")
+    if before_snap != after_snap and not changed:
+        raise Blocked(f"{repair_path.name}: snapshot changed during repair but changed_files is empty")
+    if before_snap == after_snap and changed:
+        raise Blocked(f"{repair_path.name}: changed_files is non-empty but snapshot did not change")
+    fixes = rep.get("fixes")
+    if not isinstance(fixes, list):
+        raise Blocked(f"{repair_path.name}: fixes must be a list")
+    fix_map = {f.get("issue_id"): f for f in fixes if isinstance(f, dict) and f.get("issue_id")}
+    issues_path = root / "issues.json"
+    if issues_path.is_file():
+        ledger = read(issues_path, expect=dict)
+        open_ids = [k.split("/", 1)[1] if "/" in k else k for k, v in ledger.items() if isinstance(v, dict) and v.get("status") != "resolved"]
+        repo = Path(config["repo"])
+        for oid in open_ids:
+            f = fix_map.get(oid)
+            if not f:
+                raise Blocked(f"{repair_path.name}: missing fix entry for open issue '{oid}'")
+            if f.get("status") not in {"fixed", "disputed", "blocked"}:
+                raise Blocked(f"{repair_path.name}: invalid fix status for '{oid}'")
+            ve = f.get("verification_evidence")
+            if not isinstance(ve, str) or not ve.strip():
+                raise Blocked(f"{repair_path.name}: missing verification_evidence for '{oid}'")
+            if not any(_safe_exists(b, ve) for b in (root, repo)):
+                raise Blocked(f"{repair_path.name}: verification_evidence file not found: {ve}")
+
+
+def _safe_exists(base: Path, rel: str) -> bool:
+    try:
+        return inside(base, rel).is_file()
+    except Blocked:
+        return False
 
 def update_ledger(root, reports, round_no):
     path = root / "issues.json"
@@ -421,6 +468,7 @@ def run(root):
                 elif stage == "audit":
                     if state["round"] > config["max_rounds"]:
                         raise Blocked("Audit-round budget reached; remaining issues preserved. Raise max_rounds to continue.")
+                    verify_citations(root)
                     digest = state.get("audit_digest") or snapshot(root, config)
                     state["audit_digest"] = digest
                     write(root / "state.json", state)
@@ -452,6 +500,7 @@ def run(root):
                     before = snapshot(root, config)
                     run_agent(root, config, "repair", state["round"])
                     after = snapshot(root, config)
+                    enforce_repair_contract(root, config, state["round"], before, after)
                     state["stagnant_rounds"] = state.get("stagnant_rounds", 0) + 1 if before == after else 0
                     state["round"] += 1
                     state["stage"] = "build"

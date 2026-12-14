@@ -64,7 +64,7 @@ class Phase1SnapshotTests(unittest.TestCase):
         # Create a tiny helper script that only writes main.pdf, readiness.json, repairs/round-01.json and receipt
         agent = Path(self.temp.name) / "rebuild_only_agent.py"
         agent.write_text(
-            """import ast, json, os, re, sys
+            """import ast, hashlib, json, os, re, sys
 from pathlib import Path
 import pymupdf
 prompt = sys.stdin.read()
@@ -76,7 +76,8 @@ doc = pymupdf.open(); page = doc.new_page(); page.insert_text((72, 72), "Rebuilt
 (root / "paper").mkdir(parents=True, exist_ok=True)
 doc.save(root / "paper/main.pdf"); doc.close()
 (root / "repairs").mkdir(parents=True, exist_ok=True)
-(root / outputs[0]).write_text(json.dumps({"fixes": [], "blockers": [], "manuscript_sha256": "abc"}))
+m_sha = hashlib.sha256((root / "paper/main.tex").read_bytes()).hexdigest()
+(root / outputs[0]).write_text(json.dumps({"fixes": [], "blockers": [], "changed_files": [], "manuscript_sha256": m_sha}))
 (root / "evidence").mkdir(parents=True, exist_ok=True)
 if not (root / "evidence/readiness.json").exists():
     (root / "evidence/readiness.json").write_text(json.dumps({"unverified_claims": 0, "unverified_references": 0, "missing_extractions": 0, "coverage_complete": True}, indent=2) + "\\n")
@@ -244,9 +245,12 @@ class Phase1IngestRecoveryTests(unittest.TestCase):
         self._pdf(self.root / "paper/main.pdf")
         from paperforge.io import sha
         write(self.root / "paper/build_checks.json", {"problems": [], "pdf_sha256": sha(self.root / "paper/main.pdf"), "source_sha256": sha(self.root / "paper/main.tex")})
+        (self.root / "paper/references.bib").write_text("@article{k1, title={Paywalled}, author={A}, year={2024}}\n", encoding="utf-8")
         write(self.root / "evidence/extraction_review.json", {"records": []})
-        write(self.root / "evidence/claims.json", {"claims": [{"id": "C1", "kind": "literature", "support": "supported"}]})
-        write(self.root / "evidence/citation_ledger.json", {"references": [{"key": "k1", "metadata_url": "https://example.org", "status": "verified", "claims": [{"claim_id": "C1", "support": "supported"}]}]})
+        write(self.root / "evidence/result_manifest.json", {"results": []})
+        write(self.root / "evidence/visual_checks.json", {"pages": [{"page": 1, "status": "pass"}]})
+        write(self.root / "evidence/claims.json", {"claims": [{"id": "C1", "kind": "literature", "source_id": "p1", "locator": "p. 1", "paraphrase": True, "support": "supported"}]})
+        write(self.root / "evidence/citation_ledger.json", {"references": [{"key": "k1", "metadata_url": "https://example.org", "unresolvable_reason": "paywalled", "status": "verified", "claims": [{"claim_id": "C1", "support": "supported"}]}]})
         write(self.root / "evidence/readiness.json", {"unverified_claims": 0, "unverified_references": 0, "missing_extractions": 0, "coverage_complete": True})
         failures = gate(self.root, [], config)
         self.assertTrue(any("abstract_only_disclosed" in f for f in failures))

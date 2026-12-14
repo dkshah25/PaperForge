@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "PaperForge Visual Checks",
+  "type": "object",
+  "required": ["pages"],
+  "properties": {
+    "pages": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["page", "status"],
+        "properties": {
+          "page": {"type": "integer", "minimum": 1},
+          "status": {"type": "string", "enum": ["pass", "fail"]},
+          "notes": {"type": "string"}
+        }
+      }
+    }
+  }
+}

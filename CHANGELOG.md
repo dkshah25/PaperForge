@@ -9,3 +9,10 @@
 - **Build checker**: Replaced single-regex log check with structured `parse_build_logs()` across `main.log`, `build.log`, and `main.blg`, with configurable `overfull_threshold_pt` (default `1.0`) and `build_ignore_patterns`.
 - **Exception hardening**: Added JSON shape validation in `io.read()`, traceback logging to `logs/`, `Blocked` wrapping for unexpected stage exceptions, and `KeyboardInterrupt` handling (`status="interrupted"`, lock released).
 - **Provider robustness**: `merge()`/`openalex()` skip and log malformed records into `search_log.json` `"skipped"`; added `OPENALEX_MAILTO` polite-pool support, `Retry-After` handling on HTTP 429, and stripping of auth headers on cross-host redirects.
+
+### Phase 2: Deterministic verification
+- **Citation integrity (`verify.py`)**: Parses `\cite`-family commands in `paper/*.tex` and `references.bib`, enforces key consistency with `citation_ledger.json`, verifies DOIs via Crossref/OpenAlex with disk caching, flags retractions, and ignores self-declared ledger status.
+- **Cross-reference & schema validation**: Validates `claims.json` `source_id` against `corpus.json`, `locator` page bounds, `measured` claims against `result_manifest.json` file hashes, `visual_checks.json` page coverage, and ships JSON Schemas under `resources/schemas/`.
+- **Engine-derived readiness**: Computes `unverified_claims`, `unverified_references`, and `missing_extractions` in Python and rejects mismatches with `readiness.json`.
+- **Repair contract enforcement**: Enforces `repairs/round-NN.json` coverage of all open issues, `verification_evidence` existence, `manuscript_sha256` match, and `changed_files` consistency with snapshot diff.
+- **Quote/numeric spot-check**: Verifies quoted spans and numeric values in literature claims against cited page text in `literature/json/`.
