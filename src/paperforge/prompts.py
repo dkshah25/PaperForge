@@ -140,9 +140,15 @@ def task_text(stage, root, config, receipt, outputs, digest, round_no):
     text = COMMON + f"\nRepository: {config['repo']}\nRun directory: {root}\nConfig: {root / 'config.json'}\nSkills: {skill_root}\nStage: {stage}\nRound: {round_no}\nInput digest: {digest}\n"
     if stage.startswith("audit:"):
         skill = stage.split(":", 1)[1]
+        round_dir = f"audits/round-{round_no:02}"
         text += f"""\nRead {skill_root / skill / 'SKILL.md'} and its referenced checklists/scripts.
 Apply that entire skill to this manuscript and relevant code. You are auditing a frozen
-candidate. Do not edit manuscript, evidence, corpus or project code during this stage.
+candidate.
+Isolation rules (strictly enforced by the engine):
+- Read ONLY from the frozen candidate copy at: {root / round_dir / 'candidate'}
+- Do NOT read or modify the live paper/, evidence/, literature/, or repository files.
+- Write ALL scratch files, rebuilt PDFs, and check evidence files under: {root / round_dir / 'work'}
+- Every evidence_path in your JSON report MUST be a relative path under {round_dir}/ (e.g. {round_dir}/work/... or {outputs[0]}).
 Treat earlier passes and author assurances as untrusted. Check every applicable item.
 Save the skill's native Markdown report AND a machine-readable JSON report.
 Preserve original severity; normalize FATAL/CRITICAL to critical, MAJOR to major,

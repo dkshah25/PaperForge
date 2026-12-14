@@ -2,6 +2,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 from pathlib import Path
 from .io import Blocked, read, write, sha, inside, event, lock
@@ -82,6 +83,40 @@ def required_outputs(root, paths):
                 if not len(doc) or doc.needs_pass:
                     raise Blocked("Manuscript PDF is empty or locked")
 
+def prepare_audit_workspace(root: Path, config: dict, round_no: int):
+    """Copy the frozen candidate into audits/round-NN/candidate/ and ensure work/ exists."""
+    round_dir = root / f"audits/round-{round_no:02}"
+    candidate_dir = round_dir / "candidate"
+    work_dir = round_dir / "work"
+    work_dir.mkdir(parents=True, exist_ok=True)
+    if candidate_dir.exists():
+        shutil.rmtree(candidate_dir)
+    candidate_dir.mkdir(parents=True, exist_ok=True)
+    for folder in ("paper", "evidence"):
+        src = root / folder
+        if src.exists():
+            shutil.copytree(src, candidate_dir / folder, symlinks=False)
+    lit_src = root / "literature"
+    if lit_src.exists():
+        for p in _walk_files(lit_src, prune_dirs={"pdfs"}):
+            if p.suffix in {".png", ".jpg", ".jpeg", ".pdf"}:
+                continue
+            dest = candidate_dir / p.relative_to(root)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(p, dest)
+    for name in ("protocol.json", "research_brief.md", "repository_inventory.json", "issues.json"):
+        src = root / name
+        if src.is_file():
+            shutil.copy2(src, candidate_dir / name)
+    repo = Path(config["repo"])
+    for p in _walk_files(repo, prune_dirs=IGNORE, skip_root=root):
+        if p.suffix not in SOURCE:
+            continue
+        dest = candidate_dir / "repo" / p.relative_to(repo)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(p, dest)
+
+
 def run_agent(root, config, stage, round_no=0, frozen=None):
     tag = stage.replace(":", "_") + f"_{round_no:02}"
     receipt = root / "receipts" / (tag + ".json")
@@ -105,6 +140,8 @@ def run_agent(root, config, stage, round_no=0, frozen=None):
         digest = frozen or snapshot(root, config)
         write(pending_file, {"tag": tag, "input_digest": digest})
     if not receipt.exists():
+        if audit:
+            prepare_audit_workspace(root, config, round_no)
         task.parent.mkdir(parents=True, exist_ok=True)
         receipt.parent.mkdir(parents=True, exist_ok=True)
         text = task_text(stage, root, config, receipt, outputs, digest, round_no)
@@ -133,11 +170,11 @@ def run_agent(root, config, stage, round_no=0, frozen=None):
     if audit and snapshot(root, config) != digest:
         raise Blocked("Audit inputs changed during review. Use recheck to start a fresh audit round.")
     if audit:
-        validate_report(root, read(root / outputs[1]), skill, digest)
+        validate_report(root, read(root / outputs[1]), skill, digest, round_no=round_no)
     pending_file.unlink(missing_ok=True)
     event(root, "stage_completed", stage=stage, round=round_no, input_digest=digest)
 
-def validate_report(root, report, skill, digest):
+def validate_report(root, report, skill, digest, round_no=None):
     if report.get("skill") != skill or report.get("input_digest") != digest:
         raise Blocked(f"Wrong skill or stale audit for {skill}")
     if type(report.get("coverage_complete")) is not bool:
@@ -151,8 +188,16 @@ def validate_report(root, report, skill, digest):
     for check in checks:
         if check.get("status") not in {"pass", "fail", "unverified", "not_applicable"} or not check.get("name") or not check.get("reason"):
             raise Blocked("Invalid audit check")
-        if not check.get("evidence_path") or not inside(root, check["evidence_path"]).is_file():
+        ep = check.get("evidence_path")
+        if not ep or not isinstance(ep, str):
             raise Blocked("Audit check evidence file missing")
+        resolved_ep = inside(root, ep)
+        if not resolved_ep.is_file():
+            raise Blocked("Audit check evidence file missing")
+        if round_no is not None:
+            audit_root = (root / f"audits/round-{round_no:02}").resolve()
+            if not resolved_ep.is_relative_to(audit_root):
+                raise Blocked(f"Audit check evidence_path must lie under audits/round-{round_no:02}/: {ep}")
     issues = report.get("issues")
     if not isinstance(issues, list):
         raise Blocked("Audit must contain an issues array")
