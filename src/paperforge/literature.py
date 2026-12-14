@@ -14,12 +14,18 @@ def identity(record):
     doi = re.sub(r"^https?://(?:dx\.)?doi.org/", "", doi)
     return doi or (record.get("arxiv_id") or "").split("v")[0] or re.sub(r"\W+", "", (record.get("title") or "").lower())
 
-def merge(records):
+def merge(records, skipped=None):
     merged = {}
     for record in records:
+        if not isinstance(record, dict):
+            if skipped is not None:
+                skipped.append({"reason": "non-dict record"})
+            continue
         key = identity(record)
         if not key:
-            raise Blocked("Literature record has no identity")
+            if skipped is not None:
+                skipped.append({"title": record.get("title"), "reason": "missing identity"})
+            continue
         if key not in merged:
             merged[key] = dict(record, id="p_" + hashlib.sha256(key.encode()).hexdigest()[:16])
         else:
@@ -28,23 +34,36 @@ def merge(records):
             old["discovered_by"] = list(dict.fromkeys(old.get("discovered_by", []) + record.get("discovered_by", [])))
     return list(merged.values())
 
-def openalex(query, pages):
+def openalex(query, pages, skipped=None):
     cursor = "*"
     rows, log = [], []
     headers = {}
     if os.environ.get("OPENALEX_API_KEY"):
         headers["Authorization"] = "Bearer " + os.environ["OPENALEX_API_KEY"]
+    mailto = os.environ.get("OPENALEX_MAILTO", "").strip()
     for page in range(pages):
-        params = urllib.parse.urlencode({"search": query, "per_page": 100, "cursor": cursor})
+        q_params = {"search": query, "per_page": 100, "cursor": cursor}
+        if mailto:
+            q_params["mailto"] = mailto
+        params = urllib.parse.urlencode(q_params)
         url = "https://api.openalex.org/works?" + params
         raw = json.loads(fetch(url, headers=headers))
         log.append({"provider": "openalex", "query": query, "url": url, "retrieved_at": now(), "response": raw})
         for r in raw.get("results", []):
+            if not isinstance(r, dict) or not r.get("id"):
+                if skipped is not None:
+                    skipped.append({"provider": "openalex", "reason": "missing id"})
+                continue
+            authorships = r.get("authorships", [])
+            if not isinstance(authorships, list) or any(not isinstance(a, dict) or not isinstance(a.get("author"), dict) for a in authorships):
+                if skipped is not None:
+                    skipped.append({"provider": "openalex", "id": r.get("id"), "reason": "missing author block"})
+                continue
             locations = r.get("locations") or []
             rows.append({"title": r.get("title"), "doi": r.get("doi"), "year": r.get("publication_year"),
-                         "authors": [a["author"]["display_name"] for a in r.get("authorships", [])],
-                         "source_url": r["id"], "pdf_urls": list(dict.fromkeys(l["pdf_url"] for l in locations if l.get("pdf_url") and l.get("is_oa"))),
-                         "licenses": [l.get("license") for l in locations if l.get("is_oa")],
+                         "authors": [a["author"].get("display_name", "") for a in authorships],
+                         "source_url": r["id"], "pdf_urls": list(dict.fromkeys(l["pdf_url"] for l in locations if isinstance(l, dict) and l.get("pdf_url") and l.get("is_oa"))),
+                         "licenses": [l.get("license") for l in locations if isinstance(l, dict) and l.get("is_oa")],
                          "discovered_by": ["openalex"], "raw_id": r["id"]})
         cursor = raw.get("meta", {}).get("next_cursor")
         if not cursor or not raw.get("results"):
@@ -80,23 +99,27 @@ def discover(root, config):
     queries = plan.get("queries", [])
     if not queries or not all(isinstance(q, str) and q.strip() for q in queries):
         raise Blocked("protocol.json requires a nonempty queries array")
-    rows, logs, failures = [], [], []
+    rows, logs, failures, skipped = [], [], [], []
     for provider in config["providers"]:
         adapter = {"openalex": openalex, "arxiv": arxiv}[provider]
         for query in queries:
             try:
-                r, log = adapter(query, config["pages_per_query"])
+                if provider == "openalex":
+                    r, log = adapter(query, config["pages_per_query"], skipped=skipped)
+                else:
+                    r, log = adapter(query, config["pages_per_query"])
                 rows.extend(r); logs.extend(log)
             except (Blocked, ValueError, ET.ParseError) as exc:
                 failures.append({"provider": provider, "query": query, "error": str(exc)})
     # Agent-supplied records support domain databases, citation chasing and local corpora.
     if (root / "literature/additional.json").exists():
         rows.extend(read(root / "literature/additional.json"))
-    write(root / "literature/search_log.json", {"queries": logs, "failures": failures,
+    merged = merge(rows, skipped=skipped)
+    write(root / "literature/search_log.json", {"queries": logs, "failures": failures, "skipped": skipped,
           "limits": {"pages_per_query": config["pages_per_query"], "exhaustive": False}})
-    if not rows:
+    if not merged:
         raise Blocked("No literature retrieved; configure access or supply literature/additional.json")
-    write(root / "literature/candidates.json", merge(rows))
+    write(root / "literature/candidates.json", merged)
 
 def extract(pdf, output, paper_id, ocr=False):
     import pymupdf

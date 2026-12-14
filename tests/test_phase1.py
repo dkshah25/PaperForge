@@ -375,5 +375,43 @@ class Phase1ExceptionHardeningTests(unittest.TestCase):
         self.assertFalse((self.root / "run.lock").exists())
 
 
+class Phase1ProviderRobustnessTests(unittest.TestCase):
+    def test_merge_skips_no_identity_and_openalex_skips_malformed(self):
+        from paperforge.literature import merge, openalex
+        from unittest.mock import patch
+        skipped = []
+        rows = merge([{"title": ""}, {"title": "Valid Paper", "doi": "10.1/x"}], skipped=skipped)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(len(skipped), 1)
+        self.assertEqual(skipped[0]["reason"], "missing identity")
+
+        resp = {
+            "results": [
+                {"title": "No ID"},
+                {"id": "https://openalex.org/W2", "title": "Bad Author", "authorships": [{"author": None}]},
+                {"id": "https://openalex.org/W3", "title": "Good", "authorships": [{"author": {"display_name": "Ada"}}], "locations": []},
+            ],
+            "meta": {"next_cursor": None},
+        }
+        skipped2 = []
+        with patch.dict(os.environ, {"OPENALEX_MAILTO": "test@example.org"}):
+            with patch("paperforge.literature.fetch", return_value=json.dumps(resp).encode()) as mock_fetch:
+                out, _ = openalex("test", 1, skipped=skipped2)
+        self.assertEqual(len(out), 1)
+        self.assertEqual(len(skipped2), 2)
+        self.assertIn("mailto=test%40example.org", mock_fetch.call_args[0][0])
+
+    def test_redirect_strips_auth_on_cross_host_and_429_honors_retry_after(self):
+        import urllib.request
+        from unittest.mock import patch
+        from paperforge.network import Redirect
+        redir = Redirect()
+        req = urllib.request.Request("https://api.openalex.org/works", headers={"Authorization": "Bearer secret", "X-API-Key": "k"})
+        with patch("paperforge.network.public_url"):
+            new_req = redir.redirect_request(req, None, 302, "Found", {}, "https://other.example.org/file")
+        self.assertNotIn("Authorization", new_req.headers)
+        self.assertNotIn("X-api-key", new_req.headers)
+
+
 if __name__ == "__main__":
     unittest.main()

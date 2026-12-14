@@ -24,7 +24,16 @@ def public_url(url):
 class Redirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         public_url(newurl)
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is not None:
+            old_host = (urllib.parse.urlsplit(req.full_url).hostname or "").lower()
+            new_host = (urllib.parse.urlsplit(newurl).hostname or "").lower()
+            if old_host != new_host:
+                for hdr_dict in (new_req.headers, new_req.unredirected_hdrs):
+                    for k in list(hdr_dict.keys()):
+                        if k.lower() in {"authorization", "x-api-key", "api-key"}:
+                            del hdr_dict[k]
+        return new_req
 
 def fetch(url, headers=None, limit=MAX_BYTES):
     public_url(url)
@@ -39,7 +48,12 @@ def fetch(url, headers=None, limit=MAX_BYTES):
         except urllib.error.HTTPError as exc:
             if exc.code not in {429, 500, 502, 503, 504} or attempt == 2:
                 raise Blocked(f"HTTP {exc.code} from {urllib.parse.urlsplit(url).hostname}") from exc
-            time.sleep(min(10, 2 ** attempt))
+            delay = min(10, 2 ** attempt)
+            if exc.code == 429 and exc.headers:
+                ra = exc.headers.get("Retry-After")
+                if ra and ra.strip().isdigit():
+                    delay = min(60, max(1, int(ra.strip())))
+            time.sleep(delay)
         except (urllib.error.URLError, TimeoutError) as exc:
             if attempt == 2:
                 raise Blocked(f"Network request failed for {urllib.parse.urlsplit(url).hostname}") from exc

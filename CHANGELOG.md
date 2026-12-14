@@ -1,0 +1,11 @@
+# Changelog
+
+## [0.2.0] - Unreleased
+
+### Phase 1: Run-stoppers
+- **Deterministic snapshots**: `snapshot()` now hashes only source-of-truth inputs using `os.walk` with `IGNORE` directory pruning, excludes derived TeX build artifacts (`main.pdf`, `*.aux`, `*.log`, `previews/`, `build_checks.json`, etc.), and sets `SOURCE_DATE_EPOCH` and `FORCE_SOURCE_DATE=1` during `build()`.
+- **Auditor isolation**: Each audit invocation copies the frozen candidate into `audits/round-NN/candidate/` and provides `audits/round-NN/work/` for scratch/evidence files; `validate_report()` enforces that every `evidence_path` lies under `audits/round-NN/`.
+- **Ingestion recovery**: `ingest()` blocks with an explicit list of any unresolved included records; added `paperforge retry-ingest RUN` to retry only unresolved records and resume; added `full_text_status: "abstract_only_accepted"` with mandatory `full_text_reason` (allowed only for review types and gated on `readiness.json` `abstract_only_disclosed`).
+- **Build checker**: Replaced single-regex log check with structured `parse_build_logs()` across `main.log`, `build.log`, and `main.blg`, with configurable `overfull_threshold_pt` (default `1.0`) and `build_ignore_patterns`.
+- **Exception hardening**: Added JSON shape validation in `io.read()`, traceback logging to `logs/`, `Blocked` wrapping for unexpected stage exceptions, and `KeyboardInterrupt` handling (`status="interrupted"`, lock released).
+- **Provider robustness**: `merge()`/`openalex()` skip and log malformed records into `search_log.json` `"skipped"`; added `OPENALEX_MAILTO` polite-pool support, `Retry-After` handling on HTTP 429, and stripping of auth headers on cross-host redirects.
