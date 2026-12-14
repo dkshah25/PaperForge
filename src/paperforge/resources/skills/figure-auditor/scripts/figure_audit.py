@@ -25,10 +25,10 @@ from PIL import Image, ImageDraw
 try:
     import pymupdf as fitz
 except ImportError:
-    import fitz
+    import fitz  # type: ignore[no-redef]
 
 SEV = {"CRITICAL": 3, "MAJOR": 2, "MINOR": 1}
-findings = []
+findings: list[dict] = []
 
 
 def add(sev, page, code, msg, bbox=None, src=""):

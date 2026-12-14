@@ -1,7 +1,8 @@
 # Third-party materials
 
 The following skill directories were bundled from the project author's own repository
-(`https://github.com/dkshah25/research-audit-toolkit`):
+(`https://github.com/dkshah25/research-audit-toolkit`) and are covered by the same
+MIT license as this repository:
 
 - `citation-inquisitor`
 - `figure-auditor`

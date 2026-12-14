@@ -144,9 +144,9 @@ def verify_doi_metadata(doi: str, bib_entry: dict, cache_dir: Path, fetch_fn=fet
         bib_title = bib_entry.get("title", "")
         bib_year = str(bib_entry.get("year", "")).strip()
         bib_author = _first_author_surname(bib_entry.get("author", ""))
-        title_ok = (not bib_title) or _fuzzy_match(bib_title, meta["title"]) >= 0.70
+        title_ok = (not bib_title) or _fuzzy_match(bib_title, str(meta["title"])) >= 0.70
         year_ok = (not bib_year) or (not meta["year"]) or (bib_year == meta["year"])
-        author_ok = (not bib_author) or (not meta["first_author"]) or (bib_author == meta["first_author"].lower())
+        author_ok = (not bib_author) or (not meta["first_author"]) or (bib_author == str(meta["first_author"]).lower())
         if title_ok and year_ok and author_ok:
             result["status"] = "verified"
             result["reason"] = "Metadata matched"
@@ -168,7 +168,7 @@ def verify_citations(root: Path, fetch_fn=fetch) -> tuple[list[str], list[str], 
     if not isinstance(refs, list):
         raise Blocked("evidence/citation_ledger.json: references must be a list")
 
-    ledger_by_key = {r.get("key"): r for r in refs if isinstance(r, dict) and r.get("key")}
+    ledger_by_key = {str(r["key"]): r for r in refs if isinstance(r, dict) and r.get("key")}
     for k in sorted(cited_keys):
         if k not in bib_entries:
             failures.append(f"Cited key missing from references.bib: {k}")

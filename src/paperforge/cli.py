@@ -55,12 +55,13 @@ def init(args):
 
 
 def doctor(root: Path | None = None, config: dict | None = None, check_network: bool = True) -> dict:
-    report = {
+    network_report: dict[str, str] = {}
+    report: dict[str, object] = {
         "python": sys.version.split()[0],
         "pymupdf": None,
         "tex_tools": {t: shutil.which(t) for t in ("pdflatex", "tectonic", "latexmk", "bibtex")},
         "tesseract": shutil.which("tesseract"),
-        "network": {},
+        "network": network_report,
         "agent_command": None,
     }
     try:
@@ -73,9 +74,9 @@ def doctor(root: Path | None = None, config: dict | None = None, check_network: 
         for name, url in (("openalex", "https://api.openalex.org/"), ("arxiv", "https://export.arxiv.org/"), ("crossref", "https://api.crossref.org/")):
             try:
                 with urllib.request.urlopen(url, timeout=5) as resp:
-                    report["network"][name] = f"ok ({resp.status})"
+                    network_report[name] = f"ok ({resp.status})"
             except Exception as exc:
-                report["network"][name] = f"unreachable ({type(exc).__name__})"
+                network_report[name] = f"unreachable ({type(exc).__name__})"
     if config and config.get("agent_command"):
         cmd = config["agent_command"]
         report["agent_command"] = {"executable": shutil.which(cmd[0]) or cmd[0], "configured": True}

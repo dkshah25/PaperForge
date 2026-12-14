@@ -42,6 +42,11 @@ class PipelineTests(unittest.TestCase):
             config["build_command"] = ["tectonic", "--keep-logs", "main.tex"]
         elif shutil.which("pdflatex"):
             config["build_command"] = ["pdflatex", "-interaction=nonstopmode", "-halt-on-error", "main.tex"]
+        elif not shutil.which("latexmk"):
+            config["build_command"] = [
+                sys.executable, "-c",
+                "import pymupdf; d=pymupdf.open(); p=d.new_page(); p.insert_text((72,72),'Synthetic build'); d.save('main.pdf'); d.close()",
+            ]
         config["agent_command"] = [sys.executable, str(Path(__file__).with_name("fake_agent.py"))]
         config.update(overrides)
         write(self.root / "config.json", config)
