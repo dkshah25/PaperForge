@@ -1,6 +1,7 @@
 from __future__ import annotations
 import argparse
 import json
+import re
 import shutil
 import sys
 import zipfile
@@ -28,7 +29,8 @@ def init(args):
           "paper_type": args.type, "venue": args.venue, "agent_command": command,
           "agent_timeout_seconds": 3600, "providers": ["openalex", "arxiv"],
           "pages_per_query": args.pages_per_query, "ocr": args.ocr, "max_rounds": args.max_rounds,
-          "required_clean_rounds": 2, "max_stagnant_rounds": 2})
+          "required_clean_rounds": 2, "max_stagnant_rounds": 2,
+          "overfull_threshold_pt": 1.0, "build_ignore_patterns": []})
     write(root / "state.json", {"stage": "plan", "round": 1, "status": "initialized", "clean_rounds": 0})
     return {"run_directory": str(root), "next": f'paperforge run "{root}"'}
 
@@ -47,6 +49,19 @@ def validate_config(c):
         raise Blocked("agent_command must be null or a JSON argv array")
     if not Path(c["repo"]).is_dir():
         raise Blocked("Repository path is unavailable")
+    if "overfull_threshold_pt" in c:
+        th = c["overfull_threshold_pt"]
+        if isinstance(th, bool) or not isinstance(th, (int, float)) or th < 0:
+            raise Blocked("overfull_threshold_pt must be a non-negative number")
+    if "build_ignore_patterns" in c:
+        pats = c["build_ignore_patterns"]
+        if not isinstance(pats, list) or not all(isinstance(p, str) for p in pats):
+            raise Blocked("build_ignore_patterns must be a list of regex strings")
+        for p in pats:
+            try:
+                re.compile(p)
+            except re.error as exc:
+                raise Blocked(f"Invalid regex in build_ignore_patterns ({p}): {exc}") from exc
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="PaperForge research-paper orchestration")

@@ -2,6 +2,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -278,6 +279,56 @@ def update_ledger(root, reports, round_no):
     write(path, ledger)
     return unresolved
 
+_FONT_UNDEFINED_RE = re.compile(r"Font shape\b.*\bundefined", re.I)
+_OVERFULL_MEASURED_RE = re.compile(r"Overfull \\[hv]box \(([0-9]+(?:\.[0-9]+)?)pt too (?:wide|high)\)", re.I)
+_OVERFULL_ANY_RE = re.compile(r"Overfull \\[hv]box", re.I)
+_FAILURE_PATTERNS = (
+    re.compile(r"(?:LaTeX|Package natbib|Package biblatex) Warning:.*(?:Citation|Reference)\b.*\bundefined", re.I),
+    re.compile(r"\b(?:Citation|Reference)\b.*\bundefined\b", re.I),
+    re.compile(r"There were undefined (?:references|citations)", re.I),
+    re.compile(r"Label\b.*\bmultiply defined", re.I),
+    re.compile(r"There were multiply-defined labels", re.I),
+    re.compile(r"Missing character:\s*There is no\b", re.I),
+    re.compile(r"Float too large for page\b", re.I),
+    re.compile(r"Warning--I didn't find a database entry for\b", re.I),
+    re.compile(r"Warning--empty\b.*\bin\b", re.I),
+    re.compile(r"^!\s+"),
+    re.compile(r"LaTeX Error:", re.I),
+    re.compile(r"Fatal error occurred|Emergency stop", re.I),
+)
+
+
+def parse_build_logs(main_log: str, build_log: str, blg_log: str = "", overfull_threshold_pt: float = 1.0, ignore_patterns: list[str] | None = None) -> dict:
+    """Parse LaTeX/BibTeX logs into deterministic failures (problems) and non-blocking warnings."""
+    ignores = [re.compile(p) for p in (ignore_patterns or [])]
+    problems: set[str] = set()
+    warnings: set[str] = set()
+    combined = "\n".join(part for part in (main_log, build_log, blg_log) if part)
+    for raw_line in combined.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if any(rx.search(line) for rx in ignores):
+            continue
+        if _FONT_UNDEFINED_RE.search(line):
+            warnings.add(line)
+            continue
+        m_over = _OVERFULL_MEASURED_RE.search(line)
+        if m_over:
+            pts = float(m_over.group(1))
+            if pts > overfull_threshold_pt:
+                problems.add(line)
+            else:
+                warnings.add(line)
+            continue
+        if _OVERFULL_ANY_RE.search(line):
+            problems.add(line)
+            continue
+        if any(rx.search(line) for rx in _FAILURE_PATTERNS):
+            problems.add(line)
+    return {"problems": sorted(problems), "warnings": sorted(warnings)}
+
+
 def build(root, config):
     """Compile the source ourselves; a supplied PDF is never sufficient."""
     folder = root / "paper"
@@ -296,11 +347,16 @@ def build(root, config):
     if result.returncode:
         raise Blocked("Manuscript build failed; inspect paper/build.log and repair source before resume")
     required_outputs(root, ["paper/main.pdf"])
-    import re
-    logs = (folder / "build.log").read_text(errors="replace")
-    if (folder / "main.log").exists():
-        logs += (folder / "main.log").read_text(errors="replace")
-    problems = sorted(set(re.findall(r"[^\n]*(?:undefined|Overfull \\[hv]box|multiply defined)[^\n]*", logs, re.I)))
+    build_log_text = (folder / "build.log").read_text(encoding="utf-8", errors="replace")
+    main_log_text = (folder / "main.log").read_text(encoding="utf-8", errors="replace") if (folder / "main.log").exists() else ""
+    blg_log_text = (folder / "main.blg").read_text(encoding="utf-8", errors="replace") if (folder / "main.blg").exists() else ""
+    parsed = parse_build_logs(
+        main_log_text,
+        build_log_text,
+        blg_log_text,
+        overfull_threshold_pt=float(config.get("overfull_threshold_pt", 1.0)),
+        ignore_patterns=config.get("build_ignore_patterns", []),
+    )
     import pymupdf
     previews = folder / "previews"
     previews.mkdir(exist_ok=True)
@@ -309,8 +365,14 @@ def build(root, config):
     with pymupdf.open(folder / "main.pdf") as document:
         for i, page in enumerate(document):
             page.get_pixmap(dpi=140).save(previews / f"page_{i + 1:04}.png")
-    write(folder / "build_checks.json", {"command": command, "exit_code": result.returncode,
-          "source_sha256": sha(folder / "main.tex"), "pdf_sha256": sha(folder / "main.pdf"), "problems": problems})
+    write(folder / "build_checks.json", {
+        "command": command,
+        "exit_code": result.returncode,
+        "source_sha256": sha(folder / "main.tex"),
+        "pdf_sha256": sha(folder / "main.pdf"),
+        "problems": parsed["problems"],
+        "warnings": parsed["warnings"],
+    })
 
 
 def run(root):

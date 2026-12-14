@@ -254,5 +254,57 @@ class Phase1IngestRecoveryTests(unittest.TestCase):
         self.assertEqual(gate(self.root, [], config), [])
 
 
+class Phase1BuildCheckerTests(unittest.TestCase):
+    def test_font_substitution_not_failure_and_small_overfull_is_warning(self):
+        from paperforge.engine import parse_build_logs
+        main_log = (
+            "LaTeX Font Warning: Font shape `OT1/cmr/m/n' in size <7.5> not available\n"
+            "LaTeX Font Warning: Font shape `T1/ptm/m/sc' undefined\n"
+            "Overfull \\hbox (0.45pt too wide) in paragraph at lines 10--12\n"
+            "Overfull \\hbox (2.3pt too wide) in paragraph at lines 20--22\n"
+        )
+        res = parse_build_logs(main_log, "", "", overfull_threshold_pt=1.0)
+        self.assertEqual(len(res["problems"]), 1)
+        self.assertIn("2.3pt too wide", res["problems"][0])
+        self.assertEqual(len(res["warnings"]), 2)
+        self.assertTrue(any("0.45pt" in w for w in res["warnings"]))
+        self.assertTrue(any("Font shape" in w for w in res["warnings"]))
+
+    def test_all_failure_categories_and_ignore_patterns(self):
+        from paperforge.engine import parse_build_logs
+        main_log = (
+            "LaTeX Warning: Citation `smith2024' on page 1 undefined on input line 15.\n"
+            "LaTeX Warning: Reference `sec:method' on page 2 undefined on input line 30.\n"
+            "LaTeX Warning: Label `eq:main' multiply defined.\n"
+            "Missing character: There is no Ω in font cmr10!\n"
+            "LaTeX Warning: Float too large for page by 12.5pt on input line 44.\n"
+            "! Undefined control sequence.\n"
+        )
+        blg_log = (
+            "Warning--I didn't find a database entry for \"missingkey\"\n"
+            "Warning--empty journal in smith2024\n"
+        )
+        res = parse_build_logs(main_log, "", blg_log)
+        self.assertEqual(len(res["problems"]), 8)
+        # Ignore Missing character via pattern
+        res2 = parse_build_logs(main_log, "", blg_log, ignore_patterns=[r"Missing character:"])
+        self.assertEqual(len(res2["problems"]), 7)
+
+    def test_config_validation_for_build_checker(self):
+        from paperforge.cli import validate_config
+        with tempfile.TemporaryDirectory() as td:
+            base = {
+                "paper_type": "research", "max_rounds": 4, "pages_per_query": 1,
+                "agent_timeout_seconds": 60, "required_clean_rounds": 2, "max_stagnant_rounds": 2,
+                "providers": [], "agent_command": None, "repo": td,
+            }
+            c = dict(base, overfull_threshold_pt=-0.5)
+            with self.assertRaisesRegex(Blocked, "overfull_threshold_pt"):
+                validate_config(c)
+            c2 = dict(base, build_ignore_patterns=["[unclosed"])
+            with self.assertRaisesRegex(Blocked, "Invalid regex"):
+                validate_config(c2)
+
+
 if __name__ == "__main__":
     unittest.main()
