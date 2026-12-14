@@ -159,6 +159,9 @@ def main(argv=None):
                           "note": "Inspect for private project details before publication. Third-party full texts excluded."}
         print(json.dumps(result, indent=2))
         return 0
+    except KeyboardInterrupt:
+        print("Interrupted by user", file=sys.stderr)
+        return 130
     except (Blocked, OSError, ValueError, KeyError) as exc:
         print(f"Blocked: {exc}", file=sys.stderr)
         return 2

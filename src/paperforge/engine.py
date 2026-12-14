@@ -6,7 +6,7 @@ import re
 import shutil
 import subprocess
 from pathlib import Path
-from .io import Blocked, read, write, sha, inside, event, lock
+from .io import Blocked, read, write, sha, inside, event, lock, save_traceback
 from .literature import discover, ingest
 from .prompts import SKILLS, task_text
 
@@ -71,7 +71,7 @@ def snapshot(root, config):
     files["config"] = hashlib.sha256(json.dumps({k: config[k] for k in ("repo", "topic", "paper_type", "venue")}, sort_keys=True).encode()).hexdigest()
     return hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest()
 
-def required_outputs(root, paths):
+def required_outputs(root, paths, stage=""):
     for name in paths:
         p = inside(root, name)
         if not p.is_file() or p.stat().st_size == 0:
@@ -80,9 +80,14 @@ def required_outputs(root, paths):
             read(p)
         if p.suffix == ".pdf":
             import pymupdf
-            with pymupdf.open(p) as doc:
-                if not len(doc) or doc.needs_pass:
-                    raise Blocked("Manuscript PDF is empty or locked")
+            try:
+                with pymupdf.open(p) as doc:
+                    if not len(doc) or doc.needs_pass:
+                        raise Blocked(f"Manuscript PDF is empty or locked: {name}")
+            except Blocked:
+                raise
+            except Exception as exc:
+                raise Blocked(f"Invalid PDF output {name} (stage {stage}): {type(exc).__name__}: {exc}") from exc
 
 def prepare_audit_workspace(root: Path, config: dict, round_no: int):
     """Copy the frozen candidate into audits/round-NN/candidate/ and ensure work/ exists."""
@@ -164,18 +169,20 @@ def run_agent(root, config, stage, round_no=0, frozen=None):
             raise Blocked(f"Agent exited {result.returncode}; inspect {log}")
         if not receipt.exists():
             raise Blocked(f"Agent produced no receipt; inspect {log}")
-    r = read(receipt)
+    r = read(receipt, expect=dict)
     if r.get("stage") != stage or r.get("input_digest") != digest or r.get("outputs") != outputs:
         raise Blocked(f"Invalid/stale receipt: {receipt}")
-    required_outputs(root, outputs)
+    required_outputs(root, outputs, stage=stage)
     if audit and snapshot(root, config) != digest:
         raise Blocked("Audit inputs changed during review. Use recheck to start a fresh audit round.")
     if audit:
-        validate_report(root, read(root / outputs[1]), skill, digest, round_no=round_no)
+        validate_report(root, read(root / outputs[1], expect=dict), skill, digest, round_no=round_no)
     pending_file.unlink(missing_ok=True)
     event(root, "stage_completed", stage=stage, round=round_no, input_digest=digest)
 
 def validate_report(root, report, skill, digest, round_no=None):
+    if not isinstance(report, dict):
+        raise Blocked(f"Audit report for {skill} must be a JSON object")
     if report.get("skill") != skill or report.get("input_digest") != digest:
         raise Blocked(f"Wrong skill or stale audit for {skill}")
     if type(report.get("coverage_complete")) is not bool:
@@ -187,6 +194,8 @@ def validate_report(root, report, skill, digest, round_no=None):
     if not isinstance(checks, list) or not checks:
         raise Blocked("Audit must contain actual checks")
     for check in checks:
+        if not isinstance(check, dict):
+            raise Blocked("Invalid audit check: each check must be a JSON object")
         if check.get("status") not in {"pass", "fail", "unverified", "not_applicable"} or not check.get("name") or not check.get("reason"):
             raise Blocked("Invalid audit check")
         ep = check.get("evidence_path")
@@ -204,6 +213,8 @@ def validate_report(root, report, skill, digest, round_no=None):
         raise Blocked("Audit must contain an issues array")
     ids = set()
     for issue in issues:
+        if not isinstance(issue, dict):
+            raise Blocked("Invalid audit issue: each issue must be a JSON object")
         if not all(isinstance(issue.get(k), str) and issue[k].strip() for k in ("id", "location", "finding", "evidence", "fix")):
             raise Blocked("Incomplete issue record")
         if issue["id"] in ids:
@@ -216,7 +227,7 @@ def gate(root, reports, config=None):
     if config is None:
         config = read(root / "config.json")
     failures = []
-    build_record = read(root / "paper/build_checks.json")
+    build_record = read(root / "paper/build_checks.json", expect=dict)
     if build_record.get("problems") or build_record.get("pdf_sha256") != sha(root / "paper/main.pdf") or build_record.get("source_sha256") != sha(root / "paper/main.tex"):
         failures.append("build errors, unresolved references or stale PDF")
     for r in reports:
@@ -226,40 +237,50 @@ def gate(root, reports, config=None):
             failures.append(r["skill"] + ": failed/unverified checks")
         if any(i["status"] != "resolved" for i in r["issues"]):
             failures.append(r["skill"] + ": unresolved issues")
-    ready = read(root / "evidence/readiness.json")
+    ready = read(root / "evidence/readiness.json", expect=dict)
     for key in ("unverified_claims", "unverified_references", "missing_extractions"):
         if type(ready.get(key)) is not int or ready[key] != 0:
             failures.append("readiness: " + key)
     if ready.get("coverage_complete") is not True:
         failures.append("readiness: incomplete coverage")
     # Require a review row for every extracted source, pinned to the exact downloaded PDF.
-    corpus = read(root / "literature/corpus.json")["records"]
-    reviews = read(root / "evidence/extraction_review.json").get("records", [])
-    mapping = {r["id"]: r for r in reviews}
+    corpus_data = read(root / "literature/corpus.json", expect=dict)
+    corpus = corpus_data.get("records")
+    if not isinstance(corpus, list):
+        raise Blocked("Invalid JSON shape in literature/corpus.json: records must be a list")
+    reviews_data = read(root / "evidence/extraction_review.json", expect=dict)
+    reviews = reviews_data.get("records", [])
+    if not isinstance(reviews, list) or any(not isinstance(r, dict) for r in reviews):
+        raise Blocked("Invalid JSON shape in evidence/extraction_review.json: records must be a list of objects")
+    mapping = {r.get("id"): r for r in reviews}
     if len(mapping) != len(reviews):
         failures.append("duplicate extraction review IDs")
     for record in corpus:
-        if record["status"] == "abstract_only_accepted":
+        if not isinstance(record, dict):
+            raise Blocked("Invalid JSON shape in literature/corpus.json: each record must be an object")
+        if record.get("status") == "abstract_only_accepted":
             if config.get("paper_type") == "research":
-                failures.append("abstract_only_accepted not allowed for research: " + record["id"])
+                failures.append("abstract_only_accepted not allowed for research: " + str(record.get("id")))
             elif ready.get("abstract_only_disclosed") is not True:
-                failures.append("readiness missing abstract_only_disclosed for: " + record["id"])
+                failures.append("readiness missing abstract_only_disclosed for: " + str(record.get("id")))
             continue
-        if record["status"] != "extracted":
-            failures.append("included full text unavailable: " + record["id"])
+        if record.get("status") != "extracted":
+            failures.append("included full text unavailable: " + str(record.get("id")))
             continue
         review = mapping.get(record["id"], {})
-        parsed = read(inside(root, record["json"]))
+        parsed = read(inside(root, record["json"]), expect=dict)
         actual_sha = sha(inside(root, record["pdf"]))
         if review.get("status") != "verified" or review.get("pdf_sha256") != actual_sha or parsed.get("pdf_sha256") != actual_sha or review.get("page_count_checked") != parsed.get("page_count") or review.get("problems") != []:
             failures.append("extraction not verified: " + record["id"])
-    claims = read(root / "evidence/claims.json").get("claims")
-    if not isinstance(claims, list) or not claims:
+    claims_data = read(root / "evidence/claims.json", expect=dict)
+    claims = claims_data.get("claims")
+    if not isinstance(claims, list) or not claims or any(not isinstance(c, dict) for c in claims):
         failures.append("missing claims ledger")
     elif any(c.get("kind") != "proposed" and c.get("support") != "supported" for c in claims):
         failures.append("unsupported claims in ledger")
-    refs = read(root / "evidence/citation_ledger.json").get("references")
-    if not isinstance(refs, list) or not refs or any(r.get("status") != "verified" or not r.get("metadata_url") or not r.get("claims") or any(c.get("support") != "supported" for c in r.get("claims", [])) for r in refs):
+    refs_data = read(root / "evidence/citation_ledger.json", expect=dict)
+    refs = refs_data.get("references")
+    if not isinstance(refs, list) or not refs or any(not isinstance(r, dict) for r in refs) or any(r.get("status") != "verified" or not r.get("metadata_url") or not isinstance(r.get("claims"), list) or not r.get("claims") or any(not isinstance(c, dict) or c.get("support") != "supported" for c in r.get("claims", [])) for r in refs):
         failures.append("unverified citation ledger")
     return failures
 
@@ -445,8 +466,21 @@ def run(root):
                 if state["stage"] == "done":
                     event(root, "complete", digest=state["final_digest"])
                     return state
-        except (Blocked, OSError, ValueError, KeyError) as exc:
+        except KeyboardInterrupt:
+            state.update(status="interrupted")
+            write(root / "state.json", state)
+            event(root, "interrupted", stage=state.get("stage"))
+            raise
+        except Blocked as exc:
             state.update(status="blocked", blocked_reason=str(exc))
             write(root / "state.json", state)
-            event(root, "blocked", reason=str(exc))
-            raise Blocked(str(exc)) from exc
+            event(root, "blocked", stage=state.get("stage"), reason=str(exc))
+            raise
+        except Exception as exc:
+            cur_stage = state.get("stage", "unknown")
+            tb_rel = save_traceback(root, cur_stage)
+            msg = f"Stage '{cur_stage}' failed: {type(exc).__name__}: {exc} (traceback: {tb_rel})"
+            state.update(status="blocked", blocked_reason=msg)
+            write(root / "state.json", state)
+            event(root, "blocked", stage=cur_stage, reason=msg, traceback=tb_rel)
+            raise Blocked(msg) from exc

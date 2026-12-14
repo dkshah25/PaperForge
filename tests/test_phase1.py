@@ -306,5 +306,74 @@ class Phase1BuildCheckerTests(unittest.TestCase):
                 validate_config(c2)
 
 
+class Phase1ExceptionHardeningTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.repo = Path(self.temp.name) / "repo"
+        self.repo.mkdir()
+        self.root = self.repo / ".paperforge" / "paper"
+        args = argparse.Namespace(
+            repo=str(self.repo), run_dir=None, name="paper", topic="exc-test",
+            type="research", venue="", agent_command=None, max_rounds=8, pages_per_query=1, ocr=False,
+        )
+        init(args)
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def test_malformed_truncated_and_bom_json_become_blocked(self):
+        p = self.root / "evidence/readiness.json"
+        p.write_text('{"unverified_claims": ', encoding="utf-8")
+        with self.assertRaisesRegex(Blocked, "Malformed JSON"):
+            read(p, expect=dict)
+        p.write_bytes(b"\xef\xbb\xbf{}")
+        with self.assertRaisesRegex(Blocked, "UTF-8 BOM"):
+            read(p, expect=dict)
+        p.write_bytes(b"\xff\xfe{}")
+        with self.assertRaisesRegex(Blocked, "Encoding error"):
+            read(p, expect=dict)
+        p.write_text("[]", encoding="utf-8")
+        with self.assertRaisesRegex(Blocked, "expected dict, got list"):
+            read(p, expect=dict)
+
+    def test_non_dict_audit_check_and_list_readiness_rejected(self):
+        from paperforge.engine import validate_report, gate
+        (self.root / "audits/round-01").mkdir(parents=True, exist_ok=True)
+        (self.root / "audits/round-01/x.md").write_text("ok", encoding="utf-8")
+        with self.assertRaisesRegex(Blocked, "must be a JSON object"):
+            validate_report(self.root, {
+                "skill": "x", "input_digest": "d", "coverage_complete": True,
+                "unverified_count": 0, "checks": ["not-a-dict"], "issues": []
+            }, "x", "d", round_no=1)
+        (self.root / "paper/main.tex").write_text("x", encoding="utf-8")
+        doc = pymupdf.open(); doc.new_page().insert_text((72, 72), "x"); doc.save(self.root / "paper/main.pdf"); doc.close()
+        from paperforge.io import sha
+        write(self.root / "paper/build_checks.json", {"problems": [], "pdf_sha256": sha(self.root / "paper/main.pdf"), "source_sha256": sha(self.root / "paper/main.tex")})
+        (self.root / "evidence/readiness.json").write_text("[]", encoding="utf-8")
+        with self.assertRaisesRegex(Blocked, "expected dict, got list"):
+            gate(self.root, [])
+
+    def test_malformed_receipt_rejected(self):
+        from paperforge.engine import run_agent
+        write(self.root / "pending.json", {"tag": "plan_00", "input_digest": "abc"})
+        (self.root / "receipts/plan_00.json").write_text("[]", encoding="utf-8")
+        with self.assertRaisesRegex(Blocked, "expected dict, got list"):
+            run_agent(self.root, read(self.root / "config.json"), "plan")
+
+    def test_unexpected_exception_records_traceback_and_keyboard_interrupt_unlocks(self):
+        from unittest.mock import patch
+        with patch("paperforge.engine.run_agent", side_effect=AttributeError("boom")):
+            with self.assertRaisesRegex(Blocked, "Stage 'plan' failed: AttributeError: boom"):
+                run(self.root)
+        self.assertEqual(read(self.root / "state.json")["status"], "blocked")
+        self.assertTrue((self.root / "logs/error_plan.log").exists())
+        self.assertFalse((self.root / "run.lock").exists())
+        with patch("paperforge.engine.run_agent", side_effect=KeyboardInterrupt()):
+            with self.assertRaises(KeyboardInterrupt):
+                run(self.root)
+        self.assertEqual(read(self.root / "state.json")["status"], "interrupted")
+        self.assertFalse((self.root / "run.lock").exists())
+
+
 if __name__ == "__main__":
     unittest.main()
