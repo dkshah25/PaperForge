@@ -6,6 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "paperforge-orchestrator"
 version = "0.2.0"
 description = "Evidence-first, repository-aware research and review paper orchestration"
+authors = [{name = "Dharmit Shah"}]
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = ["PyMuPDF>=1.24,<2"]
