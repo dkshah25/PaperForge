@@ -8,8 +8,11 @@ from .io import Blocked, read, write, sha, inside, event, lock
 from .literature import discover, ingest
 from .prompts import SKILLS, task_text
 
-IGNORE = {".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache", ".paperforge"}
+IGNORE = {".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox", ".nox", ".paperforge"}
 SOURCE = {".py", ".ipynb", ".r", ".R", ".jl", ".js", ".ts", ".tsx", ".java", ".c", ".cpp", ".h", ".rs", ".go", ".sh", ".md", ".json", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".tex", ".bib", ".csv"}
+DERIVED_PAPER_FILES = {"main.pdf", "build_checks.json"}
+DERIVED_PAPER_EXTS = {".aux", ".log", ".fls", ".fdb_latexmk", ".out", ".toc", ".bbl", ".blg"}
+DERIVED_PAPER_DIRS = {"previews"}
 OUTPUTS = {
     "plan": ["protocol.json", "repository_inventory.json", "research_brief.md"],
     "screen": ["literature/selection.json", "literature/coverage.md"],
@@ -18,21 +21,47 @@ OUTPUTS = {
               "evidence/citation_ledger.json", "evidence/result_manifest.json", "evidence/readiness.json", "evidence/visual_checks.json"],
 }
 
+def _walk_files(base: Path, prune_dirs: set[str] | None = None, skip_root: Path | None = None):
+    if not base.exists():
+        return
+    prune = prune_dirs or set()
+    skip_resolved = skip_root.resolve() if skip_root else None
+    for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
+        dp = Path(dirpath)
+        kept = []
+        for d in sorted(dirnames):
+            if d in prune:
+                continue
+            cand = dp / d
+            if cand.is_symlink():
+                continue
+            if skip_resolved is not None and cand.resolve().is_relative_to(skip_resolved):
+                continue
+            kept.append(d)
+        dirnames[:] = kept
+        for fname in sorted(filenames):
+            p = dp / fname
+            if not p.is_symlink() and p.is_file():
+                yield p
+
+
 def snapshot(root, config):
-    """Hash stage inputs, manuscript, corpus and source files, excluding runtime reports."""
+    """Hash stage inputs, manuscript sources, corpus and repo source files, excluding derived artifacts."""
+    root = Path(root)
     files = {}
     repo = Path(config["repo"])
-    for p in repo.rglob("*"):
-        if p.is_symlink() or not p.is_file() or p.is_relative_to(root):
+    for p in _walk_files(repo, prune_dirs=IGNORE, skip_root=root):
+        if p.suffix not in SOURCE:
             continue
         rel = p.relative_to(repo)
-        if any(part in IGNORE for part in rel.parts) or p.suffix not in SOURCE:
-            continue
         files["repo/" + rel.as_posix()] = sha(p)
-    for folder in ("paper", "evidence", "literature"):
-        for p in (root / folder).rglob("*"):
-            if p.is_file() and not p.is_symlink():
-                files[p.relative_to(root).as_posix()] = sha(p)
+    for p in _walk_files(root / "paper", prune_dirs=DERIVED_PAPER_DIRS):
+        if p.name in DERIVED_PAPER_FILES or p.suffix in DERIVED_PAPER_EXTS or p.name.endswith(".synctex.gz"):
+            continue
+        files[p.relative_to(root).as_posix()] = sha(p)
+    for folder in ("evidence", "literature"):
+        for p in _walk_files(root / folder):
+            files[p.relative_to(root).as_posix()] = sha(p)
     for name in ("protocol.json", "research_brief.md", "repository_inventory.json"):
         if (root / name).exists():
             files[name] = sha(root / name)
@@ -202,10 +231,13 @@ def build(root, config):
     command = config.get("build_command", ["latexmk", "-pdf", "-interaction=nonstopmode", "-halt-on-error", "main.tex"])
     if not isinstance(command, list) or not command or not all(isinstance(x, str) for x in command):
         raise Blocked("build_command must be a JSON argument array")
+    build_env = dict(os.environ)
+    build_env.setdefault("SOURCE_DATE_EPOCH", "1700000000")
+    build_env["FORCE_SOURCE_DATE"] = "1"
     with (folder / "build.log").open("w", encoding="utf-8") as output:
         try:
             result = subprocess.run(command, cwd=folder, stdout=output, stderr=subprocess.STDOUT,
-                                    timeout=300, shell=False)
+                                    env=build_env, timeout=300, shell=False)
         except subprocess.TimeoutExpired as exc:
             raise Blocked("Manuscript build timed out") from exc
     if result.returncode:
