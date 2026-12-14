@@ -6,9 +6,10 @@ import shutil
 import sys
 import zipfile
 from pathlib import Path
-from .io import Blocked, read, write, sha, lock, event
-from .engine import run, snapshot
+from .io import Blocked, read, write, sha, lock, event, now
+from .engine import run, snapshot, resolve_agent_command
 from .literature import merge, ingest
+from .prompts import SKILLS
 
 def init(args):
     repo = Path(args.repo).resolve()
@@ -47,6 +48,21 @@ def validate_config(c):
     cmd = c.get("agent_command")
     if cmd is not None and (not isinstance(cmd, list) or not cmd or not all(isinstance(x, str) and x for x in cmd)):
         raise Blocked("agent_command must be null or a JSON argv array")
+    if "agent_commands" in c:
+        cmds = c["agent_commands"]
+        if not isinstance(cmds, dict):
+            raise Blocked("agent_commands must be a JSON object")
+        for k, v in cmds.items():
+            if k == "audit" and isinstance(v, dict):
+                for sk, sv in v.items():
+                    if not isinstance(sv, list) or not sv or not all(isinstance(x, str) and x for x in sv):
+                        raise Blocked(f"agent_commands.audit.{sk} must be a non-empty argv array")
+            elif not isinstance(v, list) or not v or not all(isinstance(x, str) and x for x in v):
+                raise Blocked(f"agent_commands.{k} must be a non-empty argv array")
+    if "agent_timeouts" in c:
+        ts = c["agent_timeouts"]
+        if not isinstance(ts, dict) or any(type(v) is not int or v < 1 for v in ts.values()):
+            raise Blocked("agent_timeouts must map stage names to positive integers")
     if not Path(c["repo"]).is_dir():
         raise Blocked("Repository path is unavailable")
     if "overfull_threshold_pt" in c:
@@ -84,6 +100,8 @@ def main(argv=None):
     p.add_argument("--doi", default=""); p.add_argument("--source-url", default="")
     p = sub.add_parser("export", help="Export own manuscript and audit records; excludes third-party full text")
     p.add_argument("run_dir"); p.add_argument("--out", required=True)
+    p = sub.add_parser("waive", help="Waive a minor/nit audit issue with author sign-off")
+    p.add_argument("run_dir"); p.add_argument("issue_key"); p.add_argument("--reason", required=True); p.add_argument("--author", required=True)
     args = parser.parse_args(argv)
     try:
         if args.command == "init":
@@ -98,6 +116,10 @@ def main(argv=None):
                 if result["stage"] == "done":
                     result["artifacts_unchanged"] = result.get("final_digest") == snapshot(root, config)
                 result["pending_task"] = read(root / "pending.json") if (root / "pending.json").exists() else None
+                stages_to_check = ["plan", "screen", "evidence", "draft", "repair"] + [f"audit:{s}" for s in SKILLS]
+                cmds_used = {json.dumps(resolve_agent_command(config, st)) for st in stages_to_check}
+                if len(cmds_used) == 1 and cmds_used != {"null"}:
+                    result["self_grading_warning"] = "All stages use the identical agent_command (self-grading risk)."
             elif args.command == "retry-ingest":
                 with lock(root):
                     state = read(root / "state.json")
@@ -139,6 +161,28 @@ def main(argv=None):
                     shutil.copyfile(args.pdf, target)
                     write(path, records)
                     result = {"id": record["id"], "pdf_sha256": sha(target)}
+            elif args.command == "waive":
+                with lock(root):
+                    issues_path = root / "issues.json"
+                    ledger = read(issues_path, expect=dict) if issues_path.is_file() else {}
+                    if args.issue_key not in ledger:
+                        raise Blocked(f"Issue key not found in issues.json: {args.issue_key}")
+                    hist = ledger[args.issue_key].get("history") or []
+                    sev = hist[-1].get("severity") if hist else None
+                    if sev not in {"minor", "nit"}:
+                        raise Blocked(f"Only minor/nit issues may be waived (got {sev!r} for {args.issue_key})")
+                    waivers_path = root / "waivers.json"
+                    waivers = read(waivers_path, expect=dict) if waivers_path.is_file() else {}
+                    waivers[args.issue_key] = {
+                        "key": args.issue_key,
+                        "severity": sev,
+                        "reason": args.reason,
+                        "author": args.author,
+                        "date": now(),
+                    }
+                    write(waivers_path, waivers)
+                    event(root, "waiver_added", key=args.issue_key, severity=sev, author=args.author, reason=args.reason)
+                    result = waivers[args.issue_key]
             elif args.command == "export":
                 dest = Path(args.out).resolve()
                 if dest.is_relative_to(root):

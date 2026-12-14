@@ -16,3 +16,9 @@
 - **Engine-derived readiness**: Computes `unverified_claims`, `unverified_references`, and `missing_extractions` in Python and rejects mismatches with `readiness.json`.
 - **Repair contract enforcement**: Enforces `repairs/round-NN.json` coverage of all open issues, `verification_evidence` existence, `manuscript_sha256` match, and `changed_files` consistency with snapshot diff.
 - **Quote/numeric spot-check**: Verifies quoted spans and numeric values in literature claims against cited page text in `literature/json/`.
+
+### Phase 3: Audit convergence
+- **Waivers**: Added `paperforge waive RUN KEY --reason ... --author ...` for `minor`/`nit` issues only (never `critical`/`major`/`moderate`), recorded in `waivers.json` and `events.jsonl`, and surfaced in `gate.json`.
+- **Stable issue identity**: Added issue fingerprinting (`skill|location|finding`), ID-drift linking (`superseded`), 2-round `disputed` deadlock detection (`disputes.md`, `needs_author_decision`), and oscillation detection.
+- **Convergence reporting**: Writes `audits/round-NN/summary.md` after each audit round with severity counts and new/recurring/resolved/waived/oscillation status.
+- **Per-stage agents**: Added `agent_commands` and `agent_timeouts` config support and `self_grading_warning` in `paperforge status`.

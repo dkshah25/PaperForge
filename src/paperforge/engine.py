@@ -93,6 +93,46 @@ def required_outputs(root, paths, stage=""):
             except Exception as exc:
                 raise Blocked(f"Invalid PDF output {name} (stage {stage}): {type(exc).__name__}: {exc}") from exc
 
+def resolve_agent_command(config: dict, stage: str):
+    cmds = config.get("agent_commands")
+    if isinstance(cmds, dict):
+        if stage.startswith("audit:"):
+            skill = stage.split(":", 1)[1]
+            audit_cfg = cmds.get("audit")
+            if isinstance(audit_cfg, dict) and skill in audit_cfg:
+                return audit_cfg[skill]
+            if isinstance(audit_cfg, list):
+                return audit_cfg
+        if stage in cmds:
+            return cmds[stage]
+        if "default" in cmds:
+            return cmds["default"]
+    return config.get("agent_command")
+
+
+def resolve_agent_timeout(config: dict, stage: str) -> int:
+    timeouts = config.get("agent_timeouts")
+    if isinstance(timeouts, dict):
+        if stage.startswith("audit:"):
+            skill = stage.split(":", 1)[1]
+            if skill in timeouts:
+                return int(timeouts[skill])
+            if "audit" in timeouts:
+                return int(timeouts["audit"])
+        if stage in timeouts:
+            return int(timeouts[stage])
+        if "default" in timeouts:
+            return int(timeouts["default"])
+    return int(config.get("agent_timeout_seconds", 3600))
+
+
+def load_waivers(root: Path) -> dict:
+    p = root / "waivers.json"
+    if not p.is_file():
+        return {}
+    return read(p, expect=dict)
+
+
 def prepare_audit_workspace(root: Path, config: dict, round_no: int):
     """Copy the frozen candidate into audits/round-NN/candidate/ and ensure work/ exists."""
     round_dir = root / f"audits/round-{round_no:02}"
@@ -156,9 +196,10 @@ def run_agent(root, config, stage, round_no=0, frozen=None):
         receipt.parent.mkdir(parents=True, exist_ok=True)
         text = task_text(stage, root, config, receipt, outputs, digest, round_no)
         task.write_text(text, encoding="utf-8")
-        command = config.get("agent_command")
+        command = resolve_agent_command(config, stage)
         if not command:
             raise Blocked(f"Agent task ready: {task}. Execute it with your coding agent, then resume.")
+        timeout_sec = resolve_agent_timeout(config, stage)
         env = dict(os.environ, PAPERFORGE_TASK=str(task), PAPERFORGE_RUN=str(root), PAPERFORGE_RECEIPT=str(receipt))
         log = root / "logs" / (tag + ".log")
         log.parent.mkdir(parents=True, exist_ok=True)
@@ -166,7 +207,7 @@ def run_agent(root, config, stage, round_no=0, frozen=None):
         with log.open("w", encoding="utf-8") as out:
             try:
                 result = subprocess.run(command, input=text, text=True, cwd=config["repo"], env=env,
-                                        stdout=out, stderr=subprocess.STDOUT, timeout=config["agent_timeout_seconds"], shell=False)
+                                        stdout=out, stderr=subprocess.STDOUT, timeout=timeout_sec, shell=False)
             except subprocess.TimeoutExpired as exc:
                 raise Blocked(f"Agent timed out; inspect {log}") from exc
         if result.returncode:
@@ -234,13 +275,20 @@ def gate(root, reports, config=None):
     build_record = read(root / "paper/build_checks.json", expect=dict)
     if build_record.get("problems") or build_record.get("pdf_sha256") != sha(root / "paper/main.pdf") or build_record.get("source_sha256") != sha(root / "paper/main.tex"):
         failures.append("build errors, unresolved references or stale PDF")
+    waivers = load_waivers(root)
     for r in reports:
         if not r["coverage_complete"] or r["unverified_count"]:
             failures.append(r["skill"] + ": incomplete coverage/unverified items")
         if any(c["status"] in {"fail", "unverified"} for c in r["checks"]):
             failures.append(r["skill"] + ": failed/unverified checks")
-        if any(i["status"] != "resolved" for i in r["issues"]):
-            failures.append(r["skill"] + ": unresolved issues")
+        for i in r["issues"]:
+            if i["status"] != "resolved":
+                key = r["skill"] + "/" + i["id"]
+                w = waivers.get(key)
+                if w and w.get("severity") in {"minor", "nit"} and i.get("severity") in {"minor", "nit"}:
+                    continue
+                failures.append(r["skill"] + ": unresolved issues")
+                break
     ready = read(root / "evidence/readiness.json", expect=dict)
     for key in ("unverified_claims", "unverified_references", "missing_extractions"):
         if type(ready.get(key)) is not int or ready[key] != 0:
@@ -331,21 +379,118 @@ def _safe_exists(base: Path, rel: str) -> bool:
     except Blocked:
         return False
 
+def _issue_fingerprint(skill: str, issue: dict) -> str:
+    loc = re.sub(r"\s+", " ", str(issue.get("location", "")).strip().lower())
+    finding = re.sub(r"\s+", " ", str(issue.get("finding", "")).strip().lower())
+    return hashlib.sha256(f"{skill}|{loc}|{finding}".encode()).hexdigest()[:16]
+
+
 def update_ledger(root, reports, round_no):
     path = root / "issues.json"
-    ledger = read(path) if path.exists() else {}
-    present = set()
+    ledger = read(path, expect=dict) if path.exists() else {}
+    waivers = load_waivers(root)
     for report in reports:
+        skill = report["skill"]
         for issue in report["issues"]:
-            key = report["skill"] + "/" + issue["id"]
-            present.add(key)
-            entry = ledger.setdefault(key, {"first_seen": round_no, "history": []})
+            key = skill + "/" + issue["id"]
+            fp = _issue_fingerprint(skill, issue)
+            if key not in ledger:
+                # Check for possible ID drift against existing unresolved issues
+                for old_k, old_v in ledger.items():
+                    if old_v.get("status") not in {"resolved", "superseded"} and old_v.get("fingerprint") == fp:
+                        old_v["status"] = "superseded"
+                        old_v["superseded_by"] = key
+                        break
+                entry = ledger.setdefault(key, {"first_seen": round_no, "fingerprint": fp, "history": []})
+            else:
+                entry = ledger[key]
+                entry["fingerprint"] = fp
+            prev_status = entry.get("status")
+            if prev_status == "resolved" and issue["status"] == "open":
+                entry["oscillated"] = True
+            else:
+                entry["oscillated"] = False
+            if issue["status"] == "disputed":
+                entry["disputed_rounds"] = entry.get("disputed_rounds", 0) + 1
+            else:
+                entry["disputed_rounds"] = 0
             entry["history"].append(dict(issue, round=round_no))
             entry["status"] = issue["status"]
     # Absence is NOT proof of resolution. Reviewer must explicitly report closure.
-    unresolved = [k for k, v in ledger.items() if v["status"] != "resolved"]
+    unresolved = []
+    for k, v in ledger.items():
+        if v["status"] in {"resolved", "superseded"}:
+            continue
+        w = waivers.get(k)
+        latest_sev = (v.get("history") or [{}])[-1].get("severity")
+        if w and w.get("severity") in {"minor", "nit"} and latest_sev in {"minor", "nit"}:
+            continue
+        unresolved.append(k)
     write(path, ledger)
     return unresolved
+
+
+def analyze_convergence(root: Path, round_no: int) -> tuple[bool, bool]:
+    """Write audits/round-NN/summary.md and detect disputed deadlocks or oscillation."""
+    ledger = read(root / "issues.json", expect=dict) if (root / "issues.json").exists() else {}
+    waivers = load_waivers(root)
+    sev_counts = {"critical": 0, "major": 0, "moderate": 0, "minor": 0, "nit": 0}
+    new_cnt = recurring_cnt = resolved_cnt = waived_cnt = 0
+    disputed_keys = []
+    oscillated_keys = []
+    for k, v in ledger.items():
+        st = v.get("status")
+        hist = v.get("history") or []
+        latest = hist[-1] if hist else {}
+        sev = latest.get("severity", "minor")
+        if st == "resolved":
+            resolved_cnt += 1
+        elif st != "superseded":
+            if k in waivers and waivers[k].get("severity") in {"minor", "nit"}:
+                waived_cnt += 1
+            else:
+                if sev in sev_counts:
+                    sev_counts[sev] += 1
+                if v.get("first_seen") == round_no:
+                    new_cnt += 1
+                else:
+                    recurring_cnt += 1
+        if v.get("disputed_rounds", 0) >= 2:
+            disputed_keys.append((k, v))
+        if v.get("oscillated"):
+            oscillated_keys.append(k)
+
+    lines = [
+        f"# Audit Round {round_no:02} Summary",
+        "",
+        f"- New open issues: {new_cnt}",
+        f"- Recurring open issues: {recurring_cnt}",
+        f"- Resolved issues (cumulative): {resolved_cnt}",
+        f"- Waived issues: {waived_cnt}",
+        f"- Open by severity: {sev_counts}",
+    ]
+    if oscillated_keys:
+        lines.append(f"- Oscillation detected: {oscillated_keys}")
+    if disputed_keys:
+        lines.append(f"- Disputed deadlock (>=2 rounds): {[k for k, _ in disputed_keys]}")
+    summary_path = root / f"audits/round-{round_no:02}/summary.md"
+    summary_path.parent.mkdir(parents=True, exist_ok=True)
+    summary_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    if disputed_keys:
+        d_lines = ["# Disputed Issues Requiring Author Decision", ""]
+        for k, v in disputed_keys:
+            latest = (v.get("history") or [{}])[-1]
+            d_lines.extend([
+                f"## {k}",
+                f"- Severity: {latest.get('severity')}",
+                f"- Location: {latest.get('location')}",
+                f"- Finding: {latest.get('finding')}",
+                f"- Audit evidence: {latest.get('evidence')}",
+                "",
+            ])
+        (root / f"audits/round-{round_no:02}/disputes.md").write_text("\n".join(d_lines), encoding="utf-8")
+    return bool(disputed_keys), bool(oscillated_keys)
 
 _FONT_UNDEFINED_RE = re.compile(r"Font shape\b.*\bundefined", re.I)
 _OVERFULL_MEASURED_RE = re.compile(r"Overfull \\[hv]box \(([0-9]+(?:\.[0-9]+)?)pt too (?:wide|high)\)", re.I)
@@ -480,10 +625,23 @@ def run(root):
                         write(root / "state.json", state)
                     reports = [read(root / f"audits/round-{state['round']:02}/{s}.json") for s in SKILLS]
                     unresolved = update_ledger(root, reports, state["round"])
-                    failures = gate(root, reports)
+                    disputed_deadlock, oscillated = analyze_convergence(root, state["round"])
+                    waivers = load_waivers(root)
+                    failures = gate(root, reports, config)
                     if unresolved:
                         failures.append(f"{len(unresolved)} historical issues lack explicit resolution")
-                    write(root / f"audits/round-{state['round']:02}/gate.json", {"input_digest": digest, "failures": failures, "unresolved": unresolved})
+                    write(root / f"audits/round-{state['round']:02}/gate.json", {
+                        "input_digest": digest,
+                        "failures": failures,
+                        "unresolved": unresolved,
+                        "waived": sorted(waivers.keys()),
+                    })
+                    if disputed_deadlock:
+                        state.update(status="needs_author_decision", blocked_reason="Disputed issue deadlock; see disputes.md")
+                        write(root / "state.json", state)
+                        raise Blocked("Disputed issue deadlock after 2 rounds; see disputes.md (needs_author_decision)")
+                    if oscillated:
+                        raise Blocked("Issue oscillation detected: a previously resolved issue reopened; see summary.md")
                     state["auditor_index"] = 0
                     state.pop("audit_digest", None)
                     if not failures:
