@@ -175,5 +175,84 @@ Path(os.environ["PAPERFORGE_RECEIPT"]).write_text(json.dumps({{"stage": stage, "
             self._run_one_audit("bad_evidence_path")
 
 
+class Phase1IngestRecoveryTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.repo = Path(self.temp.name) / "repo"
+        self.repo.mkdir()
+        self.root = self.repo / ".paperforge" / "paper"
+        args = argparse.Namespace(
+            repo=str(self.repo), run_dir=None, name="paper", topic="ingest-test",
+            type="research", venue="", agent_command=None, max_rounds=8, pages_per_query=1, ocr=False,
+        )
+        init(args)
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def _pdf(self, path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        doc = pymupdf.open(); page = doc.new_page()
+        page.insert_text((72, 72), "Synthetic full-text extraction fixture with enough text for this test.")
+        doc.save(path); doc.close()
+
+    def test_partial_failure_blocks_then_retry_ingest_resumes(self):
+        from paperforge.cli import main
+        from paperforge.literature import ingest
+        self._pdf(self.root / "literature/pdfs/p1.pdf")
+        write(self.root / "literature/candidates.json", [
+            {"id": "p1", "title": "Available One", "pdf_urls": []},
+            {"id": "p2", "title": "Missing Two", "pdf_urls": []},
+        ])
+        write(self.root / "literature/selection.json", {"decisions": [
+            {"id": "p1", "decision": "include", "reason": "direct"},
+            {"id": "p2", "decision": "include", "reason": "direct"},
+        ]})
+        write(self.root / "state.json", {"stage": "ingest", "round": 1, "status": "running", "clean_rounds": 0})
+        config = read(self.root / "config.json")
+        with self.assertRaisesRegex(Blocked, r"p2 \(Missing Two\).*literature/pdfs/p2\.pdf"):
+            ingest(self.root, config)
+        corpus = read(self.root / "literature/corpus.json")["records"]
+        self.assertEqual([r["status"] for r in corpus], ["extracted", "unavailable"])
+        # User drops in p2.pdf and runs retry-ingest (which will pause at evidence because agent_command is None, proving it advanced!)
+        self._pdf(self.root / "literature/pdfs/p2.pdf")
+        rc = main(["retry-ingest", str(self.root)])
+        # agent_command is None -> evidence stage writes task and exits 2 (Blocked)
+        self.assertEqual(rc, 2)
+        state = read(self.root / "state.json")
+        self.assertEqual(state["stage"], "evidence")
+        corpus2 = read(self.root / "literature/corpus.json")["records"]
+        self.assertEqual([r["status"] for r in corpus2], ["extracted", "extracted"])
+
+    def test_research_refuses_abstract_only_and_review_requires_disclosure(self):
+        from paperforge.engine import gate
+        from paperforge.literature import ingest
+        write(self.root / "literature/candidates.json", [{"id": "p1", "title": "Paywalled", "pdf_urls": []}])
+        write(self.root / "literature/selection.json", {"decisions": [
+            {"id": "p1", "decision": "include", "reason": "relevant",
+             "full_text_status": "abstract_only_accepted", "full_text_reason": "paywalled"}
+        ]})
+        config = read(self.root / "config.json")
+        with self.assertRaisesRegex(Blocked, "not allowed for research"):
+            ingest(self.root, config)
+        # Switch to systematic-review: ingest succeeds
+        config["paper_type"] = "systematic-review"
+        write(self.root / "config.json", config)
+        ingest(self.root, config)
+        # Gate refuses unless readiness.json has abstract_only_disclosed=True
+        (self.root / "paper/main.tex").write_text("x")
+        self._pdf(self.root / "paper/main.pdf")
+        from paperforge.io import sha
+        write(self.root / "paper/build_checks.json", {"problems": [], "pdf_sha256": sha(self.root / "paper/main.pdf"), "source_sha256": sha(self.root / "paper/main.tex")})
+        write(self.root / "evidence/extraction_review.json", {"records": []})
+        write(self.root / "evidence/claims.json", {"claims": [{"id": "C1", "kind": "literature", "support": "supported"}]})
+        write(self.root / "evidence/citation_ledger.json", {"references": [{"key": "k1", "metadata_url": "https://example.org", "status": "verified", "claims": [{"claim_id": "C1", "support": "supported"}]}]})
+        write(self.root / "evidence/readiness.json", {"unverified_claims": 0, "unverified_references": 0, "missing_extractions": 0, "coverage_complete": True})
+        failures = gate(self.root, [], config)
+        self.assertTrue(any("abstract_only_disclosed" in f for f in failures))
+        write(self.root / "evidence/readiness.json", {"unverified_claims": 0, "unverified_references": 0, "missing_extractions": 0, "coverage_complete": True, "abstract_only_disclosed": True})
+        self.assertEqual(gate(self.root, [], config), [])
+
+
 if __name__ == "__main__":
     unittest.main()

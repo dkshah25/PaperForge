@@ -5,9 +5,9 @@ import shutil
 import sys
 import zipfile
 from pathlib import Path
-from .io import Blocked, read, write, sha, lock
+from .io import Blocked, read, write, sha, lock, event
 from .engine import run, snapshot
-from .literature import merge
+from .literature import merge, ingest
 
 def init(args):
     repo = Path(args.repo).resolve()
@@ -62,7 +62,7 @@ def main(argv=None):
     p.add_argument("--max-rounds", type=int, default=8)
     p.add_argument("--pages-per-query", type=int, default=2)
     p.add_argument("--ocr", action="store_true")
-    for name in ("run", "status", "recheck"):
+    for name in ("run", "status", "recheck", "retry-ingest"):
         q = sub.add_parser(name); q.add_argument("run_dir")
     p = sub.add_parser("import-pdf", help="Add a lawfully obtained local paper before discovery")
     p.add_argument("run_dir"); p.add_argument("pdf"); p.add_argument("--title", required=True)
@@ -83,6 +83,18 @@ def main(argv=None):
                 if result["stage"] == "done":
                     result["artifacts_unchanged"] = result.get("final_digest") == snapshot(root, config)
                 result["pending_task"] = read(root / "pending.json") if (root / "pending.json").exists() else None
+            elif args.command == "retry-ingest":
+                with lock(root):
+                    state = read(root / "state.json")
+                    if state["stage"] != "ingest":
+                        raise Blocked(f"retry-ingest is only valid at stage 'ingest' (current stage: {state['stage']})")
+                    ingest(root, config, unresolved_only=True)
+                    state["stage"] = "evidence"
+                    state["status"] = "running"
+                    state.pop("blocked_reason", None)
+                    write(root / "state.json", state)
+                    event(root, "retry_ingest_resolved")
+                result = run(root)
             elif args.command == "recheck":
                 with lock(root):
                     state = read(root / "state.json")

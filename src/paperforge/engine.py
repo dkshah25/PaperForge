@@ -211,7 +211,9 @@ def validate_report(root, report, skill, digest, round_no=None):
         if issue.get("severity") not in {"critical", "major", "moderate", "minor", "nit"} or issue.get("status") not in {"open", "resolved", "disputed"}:
             raise Blocked("Invalid issue severity or status")
 
-def gate(root, reports):
+def gate(root, reports, config=None):
+    if config is None:
+        config = read(root / "config.json")
     failures = []
     build_record = read(root / "paper/build_checks.json")
     if build_record.get("problems") or build_record.get("pdf_sha256") != sha(root / "paper/main.pdf") or build_record.get("source_sha256") != sha(root / "paper/main.tex"):
@@ -236,6 +238,12 @@ def gate(root, reports):
     if len(mapping) != len(reviews):
         failures.append("duplicate extraction review IDs")
     for record in corpus:
+        if record["status"] == "abstract_only_accepted":
+            if config.get("paper_type") == "research":
+                failures.append("abstract_only_accepted not allowed for research: " + record["id"])
+            elif ready.get("abstract_only_disclosed") is not True:
+                failures.append("readiness missing abstract_only_disclosed for: " + record["id"])
+            continue
         if record["status"] != "extracted":
             failures.append("included full text unavailable: " + record["id"])
             continue

@@ -134,19 +134,33 @@ def extract(pdf, output, paper_id, ocr=False):
     write(output, value)
     return value
 
-def ingest(root, config):
+def ingest(root, config, unresolved_only=False):
     candidates = read(root / "literature/candidates.json")
     selection = read(root / "literature/selection.json")
     decisions = selection.get("decisions", [])
     ids = [d.get("id") for d in decisions]
     if len(ids) != len(set(ids)) or set(ids) != {p["id"] for p in candidates}:
         raise Blocked("Screening must decide every candidate exactly once")
+    decision_map = {}
     for d in decisions:
         if d.get("decision") not in {"include", "exclude"} or not d.get("reason"):
             raise Blocked("Each screening decision needs include/exclude and a reason")
+        if d.get("full_text_status") == "abstract_only_accepted":
+            if d.get("decision") != "include":
+                raise Blocked("full_text_status='abstract_only_accepted' is only valid for included records")
+            if config.get("paper_type") == "research":
+                raise Blocked("full_text_status='abstract_only_accepted' is not allowed for research paper_type")
+            if not isinstance(d.get("full_text_reason"), str) or not d["full_text_reason"].strip():
+                raise Blocked("full_text_status='abstract_only_accepted' requires a non-empty full_text_reason")
+        decision_map[d["id"]] = d
     included = {d["id"] for d in decisions if d["decision"] == "include"}
     if not included:
         raise Blocked("No included literature")
+    existing_map = {}
+    corpus_path = root / "literature/corpus.json"
+    if unresolved_only and corpus_path.exists():
+        for rec in read(corpus_path).get("records", []):
+            existing_map[rec.get("id")] = rec
     results = []
     for paper in candidates:
         if paper["id"] not in included:
@@ -154,6 +168,21 @@ def ingest(root, config):
         pid = paper["id"]
         if not isinstance(pid, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,80}", pid):
             raise Blocked("Invalid paper ID; only letters, numbers, underscores and hyphens are allowed")
+        if unresolved_only and pid in existing_map and existing_map[pid].get("status") == "extracted":
+            prev = existing_map[pid]
+            if (root / prev.get("pdf", "")).is_file() and (root / prev.get("json", "")).is_file():
+                results.append(prev)
+                continue
+        d = decision_map[pid]
+        if d.get("full_text_status") == "abstract_only_accepted":
+            results.append({
+                "id": pid,
+                "title": paper["title"],
+                "status": "abstract_only_accepted",
+                "full_text_reason": d["full_text_reason"].strip(),
+                "errors": [],
+            })
+            continue
         pdf = root / "literature/pdfs" / (pid + ".pdf")
         output = root / "literature/json" / (pid + ".json")
         pdf.parent.mkdir(parents=True, exist_ok=True)
@@ -180,6 +209,14 @@ def ingest(root, config):
                 record.update(status="parse_failed")
                 record["errors"].append(f"{type(exc).__name__}: {exc}")
         results.append(record)
-    write(root / "literature/corpus.json", {"records": results, "created_at": now()})
-    if not any(r["status"] == "extracted" for r in results):
-        raise Blocked("No full-text PDFs extracted. Supply lawful PDFs under literature/pdfs/<id>.pdf and resume")
+    write(corpus_path, {"records": results, "created_at": now()})
+    unresolved = [r for r in results if r["status"] not in {"extracted", "abstract_only_accepted"}]
+    if unresolved:
+        details = "; ".join(
+            f"{r['id']} ({r.get('title', '')}): errors={r.get('errors', [])}, expected=literature/pdfs/{r['id']}.pdf"
+            for r in unresolved
+        )
+        raise Blocked(
+            f"Incomplete full-text ingestion ({len(unresolved)} unresolved): {details}. "
+            "Supply lawful PDFs at the expected paths and run `paperforge retry-ingest`."
+        )
