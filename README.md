@@ -125,10 +125,14 @@ chasing in the screening stage. This is bounded coverage, never a guarantee of a
 ```bash
 paperforge status RUN
 paperforge run RUN              # resumes the same stage
+paperforge retry-ingest RUN     # retries unresolved literature PDFs and resumes
+paperforge waive RUN KEY --reason "..." --author "..."  # waive minor/nit issue
+paperforge doctor [RUN]         # check Python, PyMuPDF, TeX, network, agent
 paperforge recheck RUN          # new audit sequence after manuscript/evidence edits
-paperforge run RUN
-paperforge export RUN --out /path/outside/run/paper-delivery.zip
+paperforge export RUN --out /path/outside/run/paper-delivery.zip --include-evidence
 ```
+
+Exit codes: `0` done/advanced, `2` error/blocked, `3` awaiting manual agent task, `4` needs author decision (disputes/missing PDFs).
 
 Status is `initialized`, `running`, `blocked` or `ready_for_author_review`. The final
 status means the configured mechanical and agent-reported gates passed. Human authors
