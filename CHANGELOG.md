@@ -28,3 +28,11 @@
 - **Batched screening**: Added `prepare_screening_batches()` with query-term/citation/recency pre-ranking, configurable `max_candidates` (default 600) and `screening_batch_size` (default 60).
 - **Compact corpus**: `extract()` emits `literature/text/<id>.md` with page markers and table flags, writes `.json.gz` alongside JSON (with transparent `io.read()` support), and enforces PDF page/size limits.
 - **Unpaywall**: Added optional `unpaywall_lookup()` when `UNPAYWALL_EMAIL` is set.
+
+### Phase 5: Reliability and operations
+- **Atomic stage commit**: `pending.json` is unlinked only after `state.json` is persisted, making resume idempotent after mid-commit crashes.
+- **Lock with liveness**: `run.lock` stores `pid`, `hostname`, and `started_at`; auto-clears dead PIDs on the same host and supports `paperforge run --force-unlock`.
+- **Distinct exit codes**: `0` done/advanced, `2` error/blocked, `3` awaiting manual agent task, `4` needs author decision.
+- **Init & doctor**: `paperforge init` appends `.paperforge/` to `.git/info/exclude` and supports `--agent-command-file`; added `paperforge doctor`.
+- **Export**: Added `--include-evidence`, `MANIFEST.json` (hashes, version, sanitized config, waivers), `limitations.md`, and `export_status` (`ready` vs `incomplete`).
+- **Packaging**: Updated `pyproject.toml` to `0.2.0` with `py.typed`, `resources/**/*` package-data, ruff/mypy config, and GitHub Actions CI workflow.

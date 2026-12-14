@@ -222,8 +222,8 @@ def run_agent(root, config, stage, round_no=0, frozen=None):
         raise Blocked("Audit inputs changed during review. Use recheck to start a fresh audit round.")
     if audit:
         validate_report(root, read(root / outputs[1], expect=dict), skill, digest, round_no=round_no)
-    pending_file.unlink(missing_ok=True)
     event(root, "stage_completed", stage=stage, round=round_no, input_digest=digest)
+    return pending_file
 
 def validate_report(root, report, skill, digest, round_no=None):
     if not isinstance(report, dict):
@@ -588,10 +588,10 @@ def build(root, config):
     })
 
 
-def run(root):
+def run(root, force_unlock=False):
     root = Path(root).resolve()
     config = read(root / "config.json")
-    with lock(root):
+    with lock(root, force_unlock=force_unlock):
         state = read(root / "state.json")
         try:
             if state["stage"] == "done":
@@ -601,10 +601,11 @@ def run(root):
             while True:
                 stage = state["stage"]
                 event(root, "stage_start", stage=stage, round=state["round"])
+                pending_to_clear = None
                 if stage in {"plan", "screen", "evidence", "draft"}:
                     if stage == "screen":
                         prepare_screening_batches(root, config)
-                    run_agent(root, config, stage)
+                    pending_to_clear = run_agent(root, config, stage)
                     state["stage"] = {"plan": "discover", "screen": "ingest", "evidence": "draft", "draft": "build"}[stage]
                 elif stage == "discover":
                     discover(root, config); state["stage"] = "screen"
@@ -622,9 +623,11 @@ def run(root):
                     if snapshot(root, config) != digest:
                         raise Blocked("Frozen audit candidate changed; run recheck")
                     for index in range(state.get("auditor_index", 0), len(SKILLS)):
-                        run_agent(root, config, "audit:" + SKILLS[index], state["round"], digest)
+                        p_file = run_agent(root, config, "audit:" + SKILLS[index], state["round"], digest)
                         state["auditor_index"] = index + 1
                         write(root / "state.json", state)
+                        if p_file:
+                            p_file.unlink(missing_ok=True)
                     reports = [read(root / f"audits/round-{state['round']:02}/{s}.json") for s in SKILLS]
                     unresolved = update_ledger(root, reports, state["round"])
                     disputed_deadlock, oscillated = analyze_convergence(root, state["round"])
@@ -658,13 +661,16 @@ def run(root):
                         state["last_failures"] = failures
                 elif stage == "repair":
                     before = snapshot(root, config)
-                    run_agent(root, config, "repair", state["round"])
+                    pending_to_clear = run_agent(root, config, "repair", state["round"])
                     after = snapshot(root, config)
                     enforce_repair_contract(root, config, state["round"], before, after)
                     state["stagnant_rounds"] = state.get("stagnant_rounds", 0) + 1 if before == after else 0
                     state["round"] += 1
                     state["stage"] = "build"
                     write(root / "state.json", state)
+                    if pending_to_clear:
+                        pending_to_clear.unlink(missing_ok=True)
+                    pending_to_clear = None
                     if state["stagnant_rounds"] >= config["max_stagnant_rounds"]:
                         raise Blocked("Repair cycles made no artifact changes. Resolve blockers before resuming.")
                 else:
@@ -672,6 +678,8 @@ def run(root):
                 state["status"] = "ready_for_author_review" if state["stage"] == "done" else "running"
                 state.pop("blocked_reason", None)
                 write(root / "state.json", state)
+                if pending_to_clear:
+                    pending_to_clear.unlink(missing_ok=True)
                 if state["stage"] == "done":
                     event(root, "complete", digest=state["final_digest"])
                     return state

@@ -218,8 +218,8 @@ class Phase1IngestRecoveryTests(unittest.TestCase):
         # User drops in p2.pdf and runs retry-ingest (which will pause at evidence because agent_command is None, proving it advanced!)
         self._pdf(self.root / "literature/pdfs/p2.pdf")
         rc = main(["retry-ingest", str(self.root)])
-        # agent_command is None -> evidence stage writes task and exits 2 (Blocked)
-        self.assertEqual(rc, 2)
+        # agent_command is None -> evidence stage writes task and exits 3 (awaiting manual agent task)
+        self.assertEqual(rc, 3)
         state = read(self.root / "state.json")
         self.assertEqual(state["stage"], "evidence")
         corpus2 = read(self.root / "literature/corpus.json")["records"]

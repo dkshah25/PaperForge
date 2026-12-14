@@ -3,9 +3,11 @@ import argparse
 import json
 import re
 import shutil
+import subprocess
 import sys
 import zipfile
 from pathlib import Path
+from . import __version__
 from .io import Blocked, read, write, sha, lock, event, now
 from .engine import run, snapshot, resolve_agent_command
 from .literature import merge, ingest
@@ -18,7 +20,10 @@ def init(args):
     root = Path(args.run_dir).resolve() if args.run_dir else repo / ".paperforge" / args.name
     if root.exists() and any(root.iterdir()):
         raise Blocked("Run directory is not empty; choose another name or resume")
-    command = json.loads(args.agent_command) if args.agent_command else None
+    if getattr(args, "agent_command_file", None):
+        command = read(args.agent_command_file, expect=list)
+    else:
+        command = json.loads(args.agent_command) if args.agent_command else None
     if command is not None and (not isinstance(command, list) or not command or not all(isinstance(x, str) and x for x in command)):
         raise Blocked("agent-command must be a nonempty JSON array of executable and arguments")
     if args.max_rounds < 2 or args.pages_per_query < 1:
@@ -26,14 +31,57 @@ def init(args):
     root.mkdir(parents=True, exist_ok=True)
     for folder in ("literature", "evidence", "paper", "audits", "repairs", "logs", "tasks", "receipts"):
         (root / folder).mkdir(exist_ok=True)
-    write(root / "config.json", {"schema_version": "1.0", "repo": str(repo), "topic": args.topic,
+    write(root / "config.json", {"schema_version": "2.0", "repo": str(repo), "topic": args.topic,
           "paper_type": args.type, "venue": args.venue, "agent_command": command,
           "agent_timeout_seconds": 3600, "providers": ["openalex", "arxiv"],
           "pages_per_query": args.pages_per_query, "ocr": args.ocr, "max_rounds": args.max_rounds,
           "required_clean_rounds": 2, "max_stagnant_rounds": 2,
           "overfull_threshold_pt": 1.0, "build_ignore_patterns": []})
     write(root / "state.json", {"stage": "plan", "round": 1, "status": "initialized", "clean_rounds": 0})
-    return {"run_directory": str(root), "next": f'paperforge run "{root}"'}
+    out = {"run_directory": str(root), "next": f'paperforge run "{root}"'}
+    git_info = repo / ".git" / "info"
+    if (repo / ".git").exists():
+        git_info.mkdir(parents=True, exist_ok=True)
+        excl = git_info / "exclude"
+        existing = excl.read_text(encoding="utf-8") if excl.exists() else ""
+        if ".paperforge/" not in existing.splitlines():
+            with excl.open("a", encoding="utf-8") as f:
+                if existing and not existing.endswith("\n"):
+                    f.write("\n")
+                f.write(".paperforge/\n")
+    else:
+        out["warning"] = "Target repository is not a Git repository; .paperforge/ was not added to .git/info/exclude."
+    return out
+
+
+def doctor(root: Path | None = None, config: dict | None = None, check_network: bool = True) -> dict:
+    report = {
+        "python": sys.version.split()[0],
+        "pymupdf": None,
+        "tex_tools": {t: shutil.which(t) for t in ("pdflatex", "tectonic", "latexmk", "bibtex")},
+        "tesseract": shutil.which("tesseract"),
+        "network": {},
+        "agent_command": None,
+    }
+    try:
+        import pymupdf
+        report["pymupdf"] = pymupdf.VersionBind
+    except Exception as exc:
+        report["pymupdf"] = f"ERROR: {exc}"
+    if check_network:
+        import urllib.request
+        for name, url in (("openalex", "https://api.openalex.org/"), ("arxiv", "https://export.arxiv.org/"), ("crossref", "https://api.crossref.org/")):
+            try:
+                with urllib.request.urlopen(url, timeout=5) as resp:
+                    report["network"][name] = f"ok ({resp.status})"
+            except Exception as exc:
+                report["network"][name] = f"unreachable ({type(exc).__name__})"
+    if config and config.get("agent_command"):
+        cmd = config["agent_command"]
+        report["agent_command"] = {"executable": shutil.which(cmd[0]) or cmd[0], "configured": True}
+    if root is not None:
+        write(root / "doctor_report.json", report)
+    return report
 
 def validate_config(c):
     if c.get("paper_type") not in {"research", "narrative-review", "scoping-review", "systematic-review"}:
@@ -90,27 +138,40 @@ def main(argv=None):
     p.add_argument("--type", choices=["research", "narrative-review", "scoping-review", "systematic-review"], default="research")
     p.add_argument("--venue", default="")
     p.add_argument("--agent-command", help='JSON argument array; prompt sent on stdin, shell=False')
+    p.add_argument("--agent-command-file", help="Path to JSON file containing agent_command array")
     p.add_argument("--max-rounds", type=int, default=8)
     p.add_argument("--pages-per-query", type=int, default=2)
     p.add_argument("--ocr", action="store_true")
     for name in ("run", "status", "recheck", "retry-ingest"):
         q = sub.add_parser(name); q.add_argument("run_dir")
+        if name == "run":
+            q.add_argument("--force-unlock", action="store_true", help="Clear a stale run.lock")
+    d_p = sub.add_parser("doctor", help="Check environment dependencies and network reachability")
+    d_p.add_argument("run_dir", nargs="?")
     p = sub.add_parser("import-pdf", help="Add a lawfully obtained local paper before discovery")
     p.add_argument("run_dir"); p.add_argument("pdf"); p.add_argument("--title", required=True)
     p.add_argument("--doi", default=""); p.add_argument("--source-url", default="")
     p = sub.add_parser("export", help="Export own manuscript and audit records; excludes third-party full text")
     p.add_argument("run_dir"); p.add_argument("--out", required=True)
+    p.add_argument("--include-evidence", action="store_true", help="Include evidence/ ledgers, verifications, and schemas")
     p = sub.add_parser("waive", help="Waive a minor/nit audit issue with author sign-off")
     p.add_argument("run_dir"); p.add_argument("issue_key"); p.add_argument("--reason", required=True); p.add_argument("--author", required=True)
     args = parser.parse_args(argv)
     try:
         if args.command == "init":
             result = init(args)
+        elif args.command == "doctor":
+            if args.run_dir:
+                root = Path(args.run_dir).resolve()
+                config = read(root / "config.json"); validate_config(config)
+                result = doctor(root, config)
+            else:
+                result = doctor()
         else:
             root = Path(args.run_dir).resolve()
             config = read(root / "config.json"); validate_config(config)
             if args.command == "run":
-                result = run(root)
+                result = run(root, force_unlock=getattr(args, "force_unlock", False))
             elif args.command == "status":
                 result = read(root / "state.json")
                 if result["stage"] == "done":
@@ -189,17 +250,39 @@ def main(argv=None):
                     raise Blocked("Export destination must be outside the run directory")
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 state = read(root / "state.json")
-                if state["stage"] == "done" and state.get("final_digest") != snapshot(root, config):
+                is_ready = state.get("stage") == "done" and state.get("final_digest") == snapshot(root, config)
+                if state["stage"] == "done" and not is_ready:
                     raise Blocked("Artifacts changed after final pass; recheck before exporting")
+                export_status = "ready" if is_ready else "incomplete"
+                folders = ["paper", "audits", "repairs"]
+                if getattr(args, "include_evidence", False):
+                    folders.append("evidence")
+                exported_hashes = {}
                 with lock(root), zipfile.ZipFile(dest, "w", zipfile.ZIP_DEFLATED) as z:
-                    for folder in ("paper", "audits", "repairs"):
+                    for folder in folders:
                         for p in sorted((root / folder).rglob("*")):
                             if p.is_file() and not p.is_symlink():
-                                z.write(p, p.relative_to(root).as_posix())
-                    for name in ("issues.json", "state.json", "research_brief.md", "protocol.json"):
+                                rel = p.relative_to(root).as_posix()
+                                z.write(p, rel)
+                                exported_hashes[rel] = sha(p)
+                    for name in ("issues.json", "state.json", "research_brief.md", "protocol.json", "waivers.json"):
                         if (root / name).exists():
                             z.write(root / name, name)
-                result = {"archive": str(dest), "status": read(root / "state.json")["status"],
+                            exported_hashes[name] = sha(root / name)
+                    waivers = read(root / "waivers.json", expect=dict) if (root / "waivers.json").is_file() else {}
+                    sanitized_cfg = {k: v for k, v in config.items() if "key" not in k.lower() and "secret" not in k.lower() and "token" not in k.lower()}
+                    manifest = {
+                        "tool_version": __version__,
+                        "export_status": export_status,
+                        "run_status": state.get("status"),
+                        "waivers": list(waivers.values()),
+                        "config": sanitized_cfg,
+                        "files": exported_hashes,
+                    }
+                    z.writestr("MANIFEST.json", json.dumps(manifest, indent=2) + "\n")
+                    lim_text = "# Limitations\n\n- Engine checks verify structure, identifiers, hashes, and text presence; they do not verify scientific truth.\n"
+                    z.writestr("limitations.md", lim_text)
+                result = {"archive": str(dest), "status": state["status"], "export_status": export_status,
                           "note": "Inspect for private project details before publication. Third-party full texts excluded."}
         print(json.dumps(result, indent=2))
         return 0
@@ -207,7 +290,12 @@ def main(argv=None):
         print("Interrupted by user", file=sys.stderr)
         return 130
     except (Blocked, OSError, ValueError, KeyError) as exc:
-        print(f"Blocked: {exc}", file=sys.stderr)
+        msg = str(exc)
+        print(f"Blocked: {msg}", file=sys.stderr)
+        if "Agent task ready:" in msg:
+            return 3
+        if any(k in msg for k in ("needs_author_decision", "Disputed issue deadlock", "Incomplete full-text ingestion")):
+            return 4
         return 2
 
 if __name__ == "__main__":

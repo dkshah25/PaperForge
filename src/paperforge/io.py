@@ -4,6 +4,7 @@ import gzip
 import hashlib
 import json
 import os
+import socket
 import traceback
 from pathlib import Path
 from datetime import datetime, timezone
@@ -69,15 +70,46 @@ def event(root, kind, **data):
     with (Path(root) / "events.jsonl").open("a", encoding="utf-8") as f:
         f.write(json.dumps({"time": now(), "event": kind, **data}) + "\n")
 
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
 @contextlib.contextmanager
-def lock(root):
+def lock(root, force_unlock=False):
     path = Path(root) / "run.lock"
+    if force_unlock and path.exists():
+        path.unlink(missing_ok=True)
+    for _ in range(2):
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            break
+        except FileExistsError:
+            try:
+                info = json.loads(path.read_text(encoding="utf-8"))
+                if (
+                    isinstance(info, dict)
+                    and info.get("hostname") == socket.gethostname()
+                    and isinstance(info.get("pid"), int)
+                    and not _pid_alive(info["pid"])
+                ):
+                    path.unlink(missing_ok=True)
+                    continue
+            except Exception:
+                pass
+            raise Blocked("Another run may be active. Inspect run.lock; use --force-unlock only after confirming its process has stopped.")
     try:
-        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-    except FileExistsError:
-        raise Blocked("Another run may be active. Inspect run.lock; remove only after its process has stopped.")
-    try:
-        os.write(fd, str(os.getpid()).encode())
+        payload = json.dumps({"pid": os.getpid(), "hostname": socket.gethostname(), "started_at": now()})
+        os.write(fd, payload.encode("utf-8"))
         os.close(fd)
         yield
     finally:
