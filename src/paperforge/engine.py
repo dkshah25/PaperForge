@@ -204,9 +204,9 @@ def run_agent(root, config, stage, round_no=0, frozen=None):
         log = root / "logs" / (tag + ".log")
         log.parent.mkdir(parents=True, exist_ok=True)
         event(root, "agent_start", stage=stage, round=round_no)
-        with log.open("w", encoding="utf-8") as out:
+        with task.open("r", encoding="utf-8") as inp, log.open("w", encoding="utf-8") as out:
             try:
-                result = subprocess.run(command, input=text, text=True, cwd=config["repo"], env=env,
+                result = subprocess.run(command, stdin=inp, cwd=config["repo"], env=env,
                                         stdout=out, stderr=subprocess.STDOUT, timeout=timeout_sec, shell=False)
             except subprocess.TimeoutExpired as exc:
                 raise Blocked(f"Agent timed out; inspect {log}") from exc
