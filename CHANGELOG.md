@@ -36,3 +36,6 @@
 - **Init & doctor**: `paperforge init` appends `.paperforge/` to `.git/info/exclude` and supports `--agent-command-file`; added `paperforge doctor`.
 - **Export**: Added `--include-evidence`, `MANIFEST.json` (hashes, version, sanitized config, waivers), `limitations.md`, and `export_status` (`ready` vs `incomplete`).
 - **Packaging**: Updated `pyproject.toml` to `0.2.0` with `py.typed`, `resources/**/*` package-data, ruff/mypy config, and GitHub Actions CI workflow.
+
+### Phase 6: Tests
+- Added `tests/adversarial_agent.py` and `tests/test_phase6.py` covering adversarial agent modes (timeout, nonzero exit after receipt, malformed JSON, wrong receipt outputs, manuscript tampering during audit, scratch in `evidence/`), path-containment/merge fuzzing, provider edge fixtures, and golden build-log fixtures.
